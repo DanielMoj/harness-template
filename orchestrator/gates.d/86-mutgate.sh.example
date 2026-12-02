@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-# Mutation-Ratchet v2: Pre-Mutation-Tod=error, Äquivalenz nur nach Reviewer-Approval.
+# Mutation-Ratchet v2: Pre-Mutation-Tod=error, roter unmutierter Vorlauf=fail ohne Flake-Rerun,
+# Äquivalenz nur nach Reviewer-Approval. Schalter, jeweils leer = Verhalten wie bis 1.1.1:
+# MUT_FLAKE_MARGIN (Flake-Rerun nur nahe der Schwelle), MUT_REUSE_PATHS (Übernahme bei unveränderten
+# Eingaben), MUT_BASELINE_SCOPE (Baseline je Dateimenge) und MUT_ONLY_BEFORE_REVIEW (Zurückstellung bis
+# zum Gate-Lauf nach QA; der Orchestrator setzt dafür GATES_DEFER_MUTATION=1).
+# Vertrag mit MUT_CMD: Bericht im Stryker-Schema nach MUT_REPORT; rc 3 mit unmutated.json neben dem
+# Bericht = roter unmutierter Vorlauf; bei MUT_PRERUN_ONLY=1 nur der Vorlauf, grün = rc 0 ohne Bericht;
+# optional watch.json ({"killed_workers": n}) von einer Wache für hängende Worker.
 set -euo pipefail
 source "$ORCH/gates.d/_lib.sh"
 gate_load_config
@@ -9,8 +16,15 @@ MUT_REPORT="${MUT_REPORT:-reports/mutation/mutation.json}"
 MUT_SCORE_MIN="${MUT_SCORE_MIN:-65}"
 MUT_SCORE_FLOOR="${MUT_SCORE_FLOOR:-50}"
 MUT_RATCHET_TOL="${MUT_RATCHET_TOL:-2}"
+MUT_FLAKE_MARGIN="${MUT_FLAKE_MARGIN:-}"
+MUT_REUSE_PATHS="${MUT_REUSE_PATHS:-}"
+MUT_BASELINE_SCOPE="${MUT_BASELINE_SCOPE:-}"
 BASELINE_FILE="$ORCH/state/mut-baseline"
+BASELINES_FILE="$ORCH/state/mut-baselines.json"
+REUSE_FILE="$ORCH/state/mut-reuse.json"
 APPROVED="$ORCH/handoff/$MILESTONE/MUT-EQUIV-APPROVED.json"
+UNMUTATED_FILE="$(dirname "$MUT_REPORT")/unmutated.json"
+WATCH_FILE="$(dirname "$MUT_REPORT")/watch.json"
 
 CHANGED="$(git -C "$REPO_ROOT" diff --name-only "$BASE_SHA" | grep -E -- "$MUT_SCOPE_REGEX" | paste -sd, - || true)"
 if [ -z "$CHANGED" ]; then
@@ -18,67 +32,244 @@ if [ -z "$CHANGED" ]; then
   exit 0
 fi
 [ -n "${MUT_CMD:-}" ] || { echo "mutgate: MUT_CMD ist leer" >&2; exit 2; }
+[ -z "$MUT_FLAKE_MARGIN" ] || [[ "$MUT_FLAKE_MARGIN" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+  || { echo "mutgate: MUT_FLAKE_MARGIN muss leer oder eine Zahl ab 0 sein: $MUT_FLAKE_MARGIN" >&2; exit 2; }
+case "$MUT_BASELINE_SCOPE" in
+  ''|files) ;;
+  *) echo "mutgate: MUT_BASELINE_SCOPE muss leer oder files sein: $MUT_BASELINE_SCOPE" >&2; exit 2 ;;
+esac
+read -r -a REUSE_PATHS <<<"$MUT_REUSE_PATHS"
+for reuse_path in "${REUSE_PATHS[@]}"; do
+  case "$reuse_path" in /*|*..*) echo "mutgate: unsicherer MUT_REUSE_PATHS-Eintrag: $reuse_path" >&2; exit 2 ;; esac
+done
+# Umfang dieses Laufs: die mutierten Dateien, sortiert. Schlüssel der Baseline bei MUT_BASELINE_SCOPE=files.
+SCOPE_KEY="$(tr ',' '\n' <<<"$CHANGED" | LC_ALL=C sort | paste -sd, -)"
 
-score_from_report() {
-  local approved_json='[]'
-  [ ! -f "$APPROVED" ] || approved_json="$(jq -c '.approved // []' "$APPROVED" 2>/dev/null || echo '[]')"
-  jq -r --argjson approved "$approved_json" '
+# Zählung aus dem Bericht im Stryker-Schema: entdeckt sind Killed und Timeout, überlebend Survived und
+# NoCoverage (mit Datei, mutatorName und Anfangszeile); RuntimeError zählt nicht.
+counts_from_report() {
+  jq -c '
     [ .files | to_entries[] as $file
       | $file.value.mutants[]
       | . + {sourceFile:$file.key} ] as $mutants
-    | ([ $mutants[] | select(.status=="Killed" or .status=="Timeout") ] | length) as $detected
-    | ([ $mutants[] | select(.status=="Survived" or .status=="NoCoverage") ]) as $survivors
-    | ([ $survivors[] | select(. as $m | any($approved[]; . as $a
-        | ($m.sourceFile | endswith($a.file))
-        and ($m.mutatorName == $a.mutator)
-        and ($m.location.start.line == $a.line))) ] | length) as $equivalent
-    | (($survivors|length)-$equivalent) as $undetected
-    | if ($detected+$undetected)==0 then 100
-      else 100*$detected/($detected+$undetected) end
-    | (. * 100 | round) / 100
+    | {detected: ([ $mutants[] | select(.status=="Killed" or .status=="Timeout") ] | length),
+       survivors: [ $mutants[] | select(.status=="Survived" or .status=="NoCoverage")
+         | {file:.sourceFile, mutator:.mutatorName, line:.location.start.line} ]}
   ' "$REPO_ROOT/$MUT_REPORT"
 }
 
+# Score aus einer Zählung; nur einzeln approvte Überlebende verlassen den Nenner.
+score_from_counts() {
+  local approved_json='[]'
+  [ ! -f "$APPROVED" ] || approved_json="$(jq -c '.approved // []' "$APPROVED" 2>/dev/null || echo '[]')"
+  jq -r --argjson approved "$approved_json" '
+    .detected as $detected
+    | ([ .survivors[] | select(. as $m | any($approved[]; . as $a
+        | ($m.file | endswith($a.file))
+        and ($m.mutator == $a.mutator)
+        and ($m.line == $a.line))) ] | length) as $equivalent
+    | ((.survivors|length)-$equivalent) as $undetected
+    | if ($detected+$undetected)==0 then 100
+      else 100*$detected/($detected+$undetected) end
+    | (. * 100 | round) / 100
+  ' <<<"$1"
+}
+
+red_tests_from_report() {
+  jq -er '
+    if (.tests | length) > 0 then
+      "\(.tests | length) Tests: " + ([ .tests[] | "\(.file): \(.test) [\(.status)]" ] | join(" | "))
+    else empty end
+  ' "$REPO_ROOT/$UNMUTATED_FILE"
+}
+
+watch_note() {
+  local killed
+  [ -f "$REPO_ROOT/$WATCH_FILE" ] || return 0
+  killed="$(jq -r '.killed_workers // 0' "$REPO_ROOT/$WATCH_FILE" 2>/dev/null || echo 0)"
+  [ "$killed" = 0 ] || printf '; Wache beendete %s hängende Worker, deren Mutanten zählen nicht' "$killed"
+}
+
+meets() { awk -v score="$1" -v required="$2" 'BEGIN {exit !(score>=required)}'; }
+
+read_baseline() {
+  if [ "$MUT_BASELINE_SCOPE" = files ]; then
+    [ ! -f "$BASELINES_FILE" ] || jq -r --arg scope "$SCOPE_KEY" '.[$scope] // empty' "$BASELINES_FILE"
+  else
+    [ ! -f "$BASELINE_FILE" ] || cat "$BASELINE_FILE"
+  fi
+}
+
+# Neuer Bestwert: global in mut-baseline wie bisher oder je Dateimenge in mut-baselines.json.
+raise_baseline() {
+  local score="$1" current='{}'
+  if [ "$BASELINE" != n/a ] && ! awk -v score="$score" -v baseline="$BASELINE" 'BEGIN {exit !(score>baseline)}'; then
+    printf '%s' "$BASELINE"
+    return 0
+  fi
+  if [ "$MUT_BASELINE_SCOPE" = files ]; then
+    [ ! -f "$BASELINES_FILE" ] || current="$(cat "$BASELINES_FILE")"
+    jq --arg scope "$SCOPE_KEY" --argjson score "$score" '. + {($scope): $score}' <<<"$current" \
+      > "$BASELINES_FILE.tmp"
+    mv "$BASELINES_FILE.tmp" "$BASELINES_FILE"
+  else
+    printf '%s\n' "$score" > "$BASELINE_FILE"
+  fi
+  printf '%s' "$score"
+}
+
+# Schlüssel der Eingaben: Inhalt der mutierten Dateien und aller Dateien unter MUT_REUSE_PATHS (im
+# Arbeitsbaum, auch ignorierte), die Einstellungen mit Wirkung auf den Bericht, MUT_CMD, dieses Skript
+# und die Toolchain-Versionen. Schwellen, Rerun-Grenze und Schalter wirken nur auf das Urteil.
+mut_reuse_key() {
+  local path name
+  {
+    printf 'files=%s\n' "$SCOPE_KEY"
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      if [ -f "$REPO_ROOT/$path" ]; then
+        printf 'mutated %s %s\n' "$path" "$(sha256sum < "$REPO_ROOT/$path" | cut -d' ' -f1)"
+      else
+        printf 'mutated %s fehlt\n' "$path"
+      fi
+    done < <(tr ',' '\n' <<<"$SCOPE_KEY")
+    for path in "${REUSE_PATHS[@]}"; do
+      if [ -e "$REPO_ROOT/$path" ]; then
+        (cd "$REPO_ROOT" && find "$path" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
+      else
+        printf 'fehlt %s\n' "$path"
+      fi
+    done
+    while IFS= read -r name; do
+      case "$name" in
+        MUT_FILES|MUT_SCORE_MIN|MUT_SCORE_FLOOR|MUT_RATCHET_TOL|MUT_FLAKE_MARGIN|MUT_REUSE_PATHS) continue ;;
+        MUT_BASELINE_SCOPE|MUT_ONLY_BEFORE_REVIEW|MUT_PRERUN_ONLY|MUT_RC) continue ;;
+      esac
+      printf '%s=%s\n' "$name" "${!name}"
+    done < <(compgen -v MUT_ | LC_ALL=C sort)
+    printf 'gate %s\n' "$(sha256sum < "$0" | cut -d' ' -f1)"
+    if [ -x "$ORCH/lib/toolchain.sh" ]; then "$ORCH/lib/toolchain.sh" versions-json 2>/dev/null || true; fi
+  } | sha256sum | cut -d' ' -f1
+}
+
+write_reuse_record() {
+  local report_sha=""
+  [ -n "$REUSE_KEY" ] || return 0
+  [ "$COUNTS_FROM_FILE" != 1 ] || report_sha="$(sha256sum < "$REPO_ROOT/$MUT_REPORT" | cut -d' ' -f1)"
+  jq -n --arg key "$REUSE_KEY" --arg milestone "$MILESTONE" --argjson round "${ROUND:-0}" \
+    --arg sha "$(git -C "$REPO_ROOT" rev-parse HEAD)" --arg ts "$(date --iso-8601=seconds)" \
+    --arg files "$SCOPE_KEY" --argjson score "$SCORE" --arg report "$report_sha" --argjson counts "$COUNTS" \
+    '{key:$key,milestone:$milestone,round:$round,sha:$sha,ts:$ts,files:$files,score:$score,
+      report_sha256:(if $report == "" then null else $report end)} + $counts' > "$REUSE_FILE.tmp"
+  mv "$REUSE_FILE.tmp" "$REUSE_FILE"
+}
+
+# Ruft MUT_CMD auf. Rückgabe 0: SCORE und COUNTS gesetzt; 1: fail (Kurzbefund ausgegeben); 2: error;
+# 3: nur der Vorlauf lief und war grün (bei MUT_PRERUN_ONLY=1).
 run_mutation() {
-  rm -f "$REPO_ROOT/$MUT_REPORT"
+  local prerun_only="${1:-0}"
+  rm -f "$REPO_ROOT/$MUT_REPORT" "$REPO_ROOT/$UNMUTATED_FILE" "$REPO_ROOT/$WATCH_FILE"
   export MUT_FILES="$CHANGED"
+  if [ "$prerun_only" = 1 ]; then export MUT_PRERUN_ONLY=1; else unset MUT_PRERUN_ONLY; fi
   set +e
   bash -c "$MUT_CMD"
   MUT_RC=$?
   set -e
+  unset MUT_PRERUN_ONLY
+  # Über einem roten Vorlauf zählte jeder Mutant als entdeckt; deshalb fail und kein Flake-Rerun.
+  if [ "$MUT_RC" = 3 ] && [ -f "$REPO_ROOT/$UNMUTATED_FILE" ]; then
+    if RED="$(red_tests_from_report 2>/dev/null)"; then
+      echo "mutgate: fail (unmutierter Vorlauf rot, kein Mutant gelaufen; $RED)"
+      return 1
+    fi
+    echo "mutgate: Vorlauf rot gemeldet (rc=3), aber $UNMUTATED_FILE nennt keinen Test" >&2
+    return 2
+  fi
   if [ ! -f "$REPO_ROOT/$MUT_REPORT" ]; then
+    if [ "$prerun_only" = 1 ] && [ "$MUT_RC" = 0 ]; then
+      return 3
+    fi
     echo "mutgate: Werkzeug starb vor der Mutation (rc=$MUT_RC, Report fehlt: $MUT_REPORT)" >&2
     return 2
   fi
-  SCORE="$(score_from_report 2>/dev/null)" || {
+  if ! COUNTS="$(counts_from_report 2>/dev/null)" || ! SCORE="$(score_from_counts "$COUNTS" 2>/dev/null)"; then
     echo "mutgate: Report ist nicht im erwarteten Stryker-Format" >&2
     return 2
-  }
+  fi
+  COUNTS_FROM_FILE=1
   return 0
 }
 
-if [ -f "$BASELINE_FILE" ]; then
-  BASELINE="$(cat "$BASELINE_FILE")"
+BASELINE="$(read_baseline)"
+if [ -n "$BASELINE" ]; then
   REQUIRED="$(awk -v b="$BASELINE" -v f="$MUT_SCORE_FLOOR" -v t="$MUT_RATCHET_TOL" 'BEGIN {r=b-t; if(r<f)r=f; printf "%.2f",r}')"
 else
   BASELINE="n/a"
   REQUIRED="$MUT_SCORE_MIN"
 fi
 
-run_mutation || exit $?
+REUSE_KEY=""
+[ "${#REUSE_PATHS[@]}" -eq 0 ] || REUSE_KEY="$(mut_reuse_key)"
+COUNTS_FROM_FILE=0
+
+# Übernahme (MUT_REUSE_PATHS): gleiche Eingaben wie beim letzten bestandenen Lauf. Die gespeicherte
+# Zählung wird mit den aktuellen Freigaben und der aktuellen Schwelle neu bewertet.
+if [ -n "$REUSE_KEY" ] && [ -f "$REUSE_FILE" ] \
+    && [ "$(jq -r '.key // empty' "$REUSE_FILE" 2>/dev/null)" = "$REUSE_KEY" ]; then
+  COUNTS="$(jq -c '{detected, survivors}' "$REUSE_FILE")"
+  SCORE="$(score_from_counts "$COUNTS")"
+  SOURCE="$(jq -r '"\(.milestone) r\(.round), \(.sha[0:7])"' "$REUSE_FILE")"
+  if meets "$SCORE" "$REQUIRED"; then
+    echo "mutgate: Eingaben gleich wie beim bestandenen Lauf $SOURCE (Schlüssel $REUSE_KEY); kein Mutationslauf"
+    jq -r '.survivors[] | "mutgate: überlebend \(.file):\(.line) \(.mutator)"' "$REUSE_FILE"
+    NEW_BASELINE="$(raise_baseline "$SCORE")"
+    echo "mutgate: pass (übernommen aus $SOURCE; score=$SCORE required=$REQUIRED baseline=$NEW_BASELINE floor=$MUT_SCORE_FLOOR)"
+    exit 0
+  fi
+  echo "mutgate: übernehmbarer Score $SCORE aus $SOURCE liegt unter $REQUIRED; neu gerechnet"
+fi
+
+HAVE_SCORE=0
+# Zurückstellung (MUT_ONLY_BEFORE_REVIEW): Auf diesen Lauf folgt einer nach QA. Hier läuft nur der
+# unmutierte Vorlauf; ist er grün, rechnet der Lauf nach QA die Mutation.
+if [ "${GATES_DEFER_MUTATION:-0}" = 1 ]; then
+  if run_mutation 1; then deferred_rc=0; else deferred_rc=$?; fi
+  case "$deferred_rc" in
+    3)
+      [ -z "${GATE_MUTATION_DEFERRED_FILE:-}" ] || printf '%s\n' "$0" >> "$GATE_MUTATION_DEFERRED_FILE"
+      echo "mutgate: zurückgestellt bis zum Gate-Lauf nach QA (MUT_ONLY_BEFORE_REVIEW; unmutierter Vorlauf grün)"
+      exit 0
+      ;;
+    0) HAVE_SCORE=1 ;;
+    *) exit "$deferred_rc" ;;
+  esac
+fi
+
+[ "$HAVE_SCORE" = 1 ] || run_mutation || exit $?
 FIRST_SCORE="$SCORE"
-if ! awk -v score="$SCORE" -v required="$REQUIRED" 'BEGIN {exit !(score>=required)}'; then
-  echo "mutgate: $SCORE < $REQUIRED; genau ein Flake-Rerun"
+FIRST_COUNTS="$COUNTS"
+if ! meets "$SCORE" "$REQUIRED"; then
+  GAP="$(awk -v score="$SCORE" -v required="$REQUIRED" 'BEGIN {printf "%.2f",required-score}')"
+  # Der Rerun fängt Schwankungen von ein bis zwei Punkten ab; weit unter der Schwelle kostet er einen
+  # vollen Durchgang und kann das Ergebnis nicht drehen.
+  if [ -n "$MUT_FLAKE_MARGIN" ] && ! awk -v gap="$GAP" -v margin="$MUT_FLAKE_MARGIN" 'BEGIN {exit !(gap<=margin)}'; then
+    echo "mutgate: fail (score=$SCORE required=$REQUIRED baseline=$BASELINE floor=$MUT_SCORE_FLOOR; $GAP Punkte unter der Schwelle, mehr als MUT_FLAKE_MARGIN=$MUT_FLAKE_MARGIN, ohne Flake-Rerun$(watch_note))"
+    exit 1
+  fi
+  echo "mutgate: $SCORE < $REQUIRED ($GAP Punkte darunter); genau ein Flake-Rerun"
   run_mutation || exit $?
+  if awk -v a="$FIRST_SCORE" -v b="$SCORE" 'BEGIN {exit !(a>b)}'; then
+    COUNTS="$FIRST_COUNTS"
+    COUNTS_FROM_FILE=0
+  fi
   SCORE="$(awk -v a="$FIRST_SCORE" -v b="$SCORE" 'BEGIN {printf "%.2f",(a>b)?a:b}')"
 fi
 
-if ! awk -v score="$SCORE" -v required="$REQUIRED" 'BEGIN {exit !(score>=required)}'; then
-  echo "mutgate: fail (score=$SCORE required=$REQUIRED baseline=$BASELINE floor=$MUT_SCORE_FLOOR)"
+if ! meets "$SCORE" "$REQUIRED"; then
+  echo "mutgate: fail (score=$SCORE required=$REQUIRED baseline=$BASELINE floor=$MUT_SCORE_FLOOR$(watch_note))"
   exit 1
 fi
 
-if [ ! -f "$BASELINE_FILE" ] || awk -v score="$SCORE" -v baseline="$(cat "$BASELINE_FILE" 2>/dev/null || echo -1)" 'BEGIN {exit !(score>baseline)}'; then
-  printf '%s\n' "$SCORE" > "$BASELINE_FILE"
-fi
-echo "mutgate: pass (score=$SCORE required=$REQUIRED baseline=$(cat "$BASELINE_FILE") floor=$MUT_SCORE_FLOOR)"
+NEW_BASELINE="$(raise_baseline "$SCORE")"
+write_reuse_record
+echo "mutgate: pass (score=$SCORE required=$REQUIRED baseline=$NEW_BASELINE floor=$MUT_SCORE_FLOOR$(watch_note))"

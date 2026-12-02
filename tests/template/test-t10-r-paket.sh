@@ -2,8 +2,9 @@
 # T-10: Preset r-paket von Anfang bis Ende. Das Harness wird mit tools/install-into.sh in ein
 # Fixture-Paket eingesetzt, M0 läuft mit den Modellattrappen und den R-Gates des Presets
 # (Konfigurationszeilen und toolchain.json unverändert aus PRESET.md), danach prüft ein echter
-# muttest-Lauf den Adapter gegen 86-mutgate. Ohne R endet der Test mit "übersprungen: R fehlt"
-# und Exit 77, nie mit PASS.
+# muttest-Lauf den Adapter gegen 86-mutgate, dazu der Adapter an einem eigenen kleinen Paket und das
+# Test-Gate mit mehr als zehn Fehlschlägen. Ohne R endet der Test mit "übersprungen: R fehlt" und
+# Exit 77, nie mit PASS.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -146,7 +147,26 @@ fi
   test -z "$(git status --porcelain | grep -vE '^ M (STATUS\.md|orchestrator/state/summary\.json)$' || true)"
 )
 
+# Befund aus dem Einsatz: Das Test-Gate brach einen Testordner nach zehn Fehlschlägen ab. Jetzt laufen
+# alle Dateien.
+FAILS="$CASE_ROOT/many-fails"
+mkdir -p "$FAILS"
+cp -a "$FIXTURE/." "$FAILS/"
+rm -rf "$FAILS/tests/acceptance"
+for i in $(seq 1 12); do printf 'test_that("fails %s", expect_equal(%s, 0))\n' "$i" "$i"; done \
+  > "$FAILS/tests/testthat/test-a-fails.R"
+printf 'test_that("passes after the failures", expect_equal(clamp_add(1, 1), 2))\n' > "$FAILS/tests/testthat/test-b-pass.R"
+set +e
+(cd "$FAILS" && Rscript "$TEMPLATE/orchestrator/lib/r-tests.R" tests/testthat) > "$CASE_ROOT/many-fails.log" 2>&1
+many_rc=$?
+set -e
+[ "$many_rc" = 1 ] || { tail -n 20 "$CASE_ROOT/many-fails.log" >&2; echo "T-10 FAIL: r-tests rc=$many_rc" >&2; exit 1; }
+grep -F 'r-tests: fail — 14 Tests in tests/testthat; 12 fehlgeschlagen, 0 Fehler, 0 übersprungen' \
+  "$CASE_ROOT/many-fails.log" >/dev/null \
+  || { tail -n 20 "$CASE_ROOT/many-fails.log" >&2; echo 'T-10 FAIL: r-tests zählt nicht alle Tests' >&2; exit 1; }
+
 MUTATION=übersprungen
+ADAPTER_CASES=übersprungen
 if Rscript -e 'quit(status = if (requireNamespace("muttest", quietly = TRUE)) 0 else 1)' >/dev/null 2>&1; then
   MUT_BASE="$(git -C "$PKG" rev-parse HEAD)"
   sed -i '1a # Changed for the mutation adapter self-test; behaviour is unchanged.' "$PKG/R/clamp.R"
@@ -182,8 +202,86 @@ if Rscript -e 'quit(status = if (requireNamespace("muttest", quietly = TRUE)) 0 
   grep -F "mutgate: fail (score=$expected required=90" "$CASE_ROOT/mut-strict.log" >/dev/null
   grep -F 'r-mutation: ' "$CASE_ROOT/mut-pass.log" >/dev/null
   test -z "$(git -C "$PKG" status --porcelain --untracked-files=no | grep -vE '^ M (STATUS\.md|orchestrator/state/summary\.json)$' || true)"
-  MUTATION="muttest,score=$expected,fail@90,pass@65"
+  # Preset-Block: Flake-Grenze 5 (6.67 Punkte unter 90, kein Rerun), Wache ohne Maßnahme, Übernahme bei
+  # gleichen Eingaben ohne neuen muttest-Lauf.
+  grep -F 'mehr als MUT_FLAKE_MARGIN=5, ohne Flake-Rerun' "$CASE_ROOT/mut-strict.log" >/dev/null
+  grep -F 'mut-watch: aktiv' "$CASE_ROOT/mut-pass.log" >/dev/null
+  grep -F 'mut-watch: beendet: 0 Maßnahmen' "$CASE_ROOT/mut-pass.log" >/dev/null
+  if run_mutgate 65 "$CASE_ROOT/mut-reuse.log"; then reuse_rc=0; else reuse_rc=$?; fi
+  [ "$reuse_rc" = 0 ] || { cat "$CASE_ROOT/mut-reuse.log" >&2; echo "T-10 FAIL: Übernahme rc=$reuse_rc" >&2; exit 1; }
+  grep -F "mutgate: pass (übernommen aus M1 r1" "$CASE_ROOT/mut-reuse.log" >/dev/null
+  ! grep -F 'r-mutation: ' "$CASE_ROOT/mut-reuse.log" >/dev/null
+  MUTATION="muttest,score=$expected,fail@90,pass@65,reuse"
   printf 'T-10 evidence mutation: %s\n' "$(grep -m1 -F 'mutgate: pass' "$CASE_ROOT/mut-pass.log")"
+  printf 'T-10 evidence reuse: %s\n' "$(tail -n 1 "$CASE_ROOT/mut-reuse.log")"
+
+  # Adapter r-mutation.R an einem eigenen kleinen Paket: Testauswahl, Zusatzpfad der Paketkopie,
+  # Zeitlimit je Mutant (Endlosschleife), roter Vorlauf, reiner Vorlauf, Konfigurationsfehler. Unter
+  # trace(): muttest erhält timeout = Inf, und an muttest gehen nur die schmalen Ergebnisspalten.
+  ADAPTER="$TEMPLATE/orchestrator/lib/r-mutation.R"
+  MF="$CASE_ROOT/mutfix"
+  mkdir -p "$MF/R" "$MF/tests/testthat" "$MF/tests/fixtures"
+  printf '%s\n' 'Package: mutfix' 'Version: 0.0.1' 'Title: Mutation Adapter Fixture' \
+    'Description: Marked fixture for the harness self-test.' 'License: MIT' 'Encoding: UTF-8' > "$MF/DESCRIPTION"
+  printf 'export(count_to)\n' > "$MF/NAMESPACE"
+  printf '%s\n' 'count_to <- function(n) {' '  i <- 0' '  while (i < n) i <- i + 1' '  i' '}' > "$MF/R/count.R"
+  printf 'test_that("count_to counts up", expect_equal(count_to(5), 5))\n' > "$MF/tests/testthat/test-count.R"
+  printf 'test_that("red always fails", expect_true(FALSE))\n' > "$MF/tests/testthat/test-red.R"
+  printf 'test_that("fixture readable", expect_equal(readLines("../fixtures/data.txt"), "fixture"))\n' \
+    > "$MF/tests/testthat/test-fixture.R"
+  printf 'fixture\n' > "$MF/tests/fixtures/data.txt"
+  run_adapter() {
+    local name="$1"
+    shift
+    set +e
+    (
+      cd "$MF"
+      env REPO_ROOT="$MF" MUT_FILES=R/count.R MUT_REPORT=reports/mutation/mutation.json \
+        MUT_TEST_DIRS=tests/testthat MUT_TEST_EXCLUDE='^red$' MUT_STAGE_EXTRA_PATHS=tests/fixtures \
+        MUT_TEST_TIMEOUT=5 MUT_TEST_TIMEOUT_FACTOR=1 MUT_WORKERS=2 \
+        MUT_R_MUTATORS=arithmetic_operators,comparison_operators ADAPTER="$ADAPTER" "$@"
+    ) > "$CASE_ROOT/$name.log" 2>&1
+    ADAPTER_RC=$?
+    set -e
+  }
+  adapter_expect() {
+    local name="$1" rc="$2" text="$3"
+    [ "$ADAPTER_RC" = "$rc" ] && grep -Fq -- "$text" "$CASE_ROOT/$name.log" \
+      || { tail -n 30 "$CASE_ROOT/$name.log" >&2; echo "T-10 FAIL: $name rc=$ADAPTER_RC (erwartet $rc, '$text')" >&2; exit 1; }
+  }
+  MF_REPORT="$MF/reports/mutation/mutation.json"
+  MF_UNMUTATED="$MF/reports/mutation/unmutated.json"
+  TRACE_EXPR='trace("muttest", quote(cat("harness-probe-timeout:", timeout, "\n")), where = asNamespace("muttest"), print = FALSE)
+    trace(".record_result", quote(if (is.data.frame(test_results)) cat("harness-probe-cols:", paste(names(test_results), collapse = ","), "\n")), where = asNamespace("muttest"), print = FALSE)
+    source(Sys.getenv("ADAPTER"))'
+  run_adapter mf-full Rscript -e "$TRACE_EXPR"
+  adapter_expect mf-full 0 'Mutanten über dem Zeitlimit, im Bericht als Timeout'
+  grep -F "ausgelassen nach MUT_TEST_EXCLUDE='^red\$': tests/testthat/test-red.R" "$CASE_ROOT/mf-full.log" >/dev/null
+  grep -F 'harness-probe-timeout: Inf' "$CASE_ROOT/mf-full.log" >/dev/null
+  grep -F 'harness-probe-cols: file,test,failed,error,dir' "$CASE_ROOT/mf-full.log" >/dev/null
+  ! grep -E 'harness-probe-cols:.*result' "$CASE_ROOT/mf-full.log" >/dev/null
+  jq -e '[.files["R/count.R"].mutants[].status] | (index("Timeout") != null) and (index("Killed") != null)' \
+    "$MF_REPORT" >/dev/null
+  run_adapter mf-red MUT_TEST_EXCLUDE= Rscript "$ADAPTER"
+  adapter_expect mf-red 3 'Abbruch vor dem ersten Mutanten'
+  jq -e '.tests | any(.test == "red always fails" and .status == "fehlgeschlagen")' "$MF_UNMUTATED" >/dev/null
+  test ! -e "$MF_REPORT"
+  run_adapter mf-noextra MUT_STAGE_EXTRA_PATHS= Rscript "$ADAPTER"
+  adapter_expect mf-noextra 3 'Abbruch vor dem ersten Mutanten'
+  jq -e '.tests | any(.test == "fixture readable" and .status == "abgebrochen")' "$MF_UNMUTATED" >/dev/null
+  run_adapter mf-prerun MUT_PRERUN_ONLY=1 Rscript "$ADAPTER"
+  adapter_expect mf-prerun 0 'nur Vorlauf (MUT_PRERUN_ONLY=1): grün'
+  test ! -e "$MF_REPORT"
+  run_adapter mf-factor MUT_TEST_TIMEOUT_FACTOR=0.5 Rscript "$ADAPTER"
+  adapter_expect mf-factor 2 'MUT_TEST_TIMEOUT_FACTOR muss eine Zahl ab 1 sein'
+  run_adapter mf-regex 'MUT_TEST_EXCLUDE=(' Rscript "$ADAPTER"
+  adapter_expect mf-regex 2 'MUT_TEST_EXCLUDE ist kein gültiger regulärer Ausdruck'
+  run_adapter mf-unsafe MUT_STAGE_EXTRA_PATHS=../outside Rscript "$ADAPTER"
+  adapter_expect mf-unsafe 2 'unsicherer MUT_STAGE_EXTRA_PATHS-Eintrag'
+  ADAPTER_CASES="exclude,stage-extra,timeout,red-prerun,prerun-only,config-errors,timeout-inf,narrow-columns"
+  printf 'T-10 evidence adapter: %s\n' "$(grep -m1 -F 'Zeitlimit je Mutant' "$CASE_ROOT/mf-full.log")"
+  printf 'T-10 evidence adapter timeouts: %s\n' "$(grep -m1 -F 'im Bericht als Timeout' "$CASE_ROOT/mf-full.log")"
+  printf 'T-10 evidence adapter columns: %s\n' "$(grep -m1 -F 'harness-probe-cols:' "$CASE_ROOT/mf-full.log")"
 else
   echo 'T-10 Mutationsadapter übersprungen: muttest fehlt'
 fi
@@ -191,4 +289,4 @@ fi
 printf 'T-10 evidence toolchain: %s\n' "$(grep -m1 -F 'runtime R ok' "$CASE_ROOT/toolchain.log")"
 printf 'T-10 evidence gates: %s\n' "$(jq -c '.gates' "$PKG/orchestrator/state/M0/gates.json")"
 printf 'T-10 evidence check: %s\n' "$(grep -m1 -F 'r-check: pass' "$PKG/orchestrator/state/M0/gate-lint.log")"
-echo "T-10 PASS: install=tools/install-into.sh preset-blocks=config-env,toolchain m0=done gates=deps,lint,tests,trace,territory,mutgate,golden-adr R/=unchanged rbuildignore=complete mutation=$MUTATION"
+echo "T-10 PASS: install=tools/install-into.sh preset-blocks=config-env,toolchain m0=done gates=deps,lint,tests,trace,territory,mutgate,golden-adr R/=unchanged rbuildignore=complete r-tests=no-abort-after-10 mutation=$MUTATION adapter=$ADAPTER_CASES"

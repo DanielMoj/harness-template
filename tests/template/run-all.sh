@@ -18,6 +18,7 @@ for test_script in \
   test-t8-gates.sh \
   test-t9-install.sh \
   test-t10-r-paket.sh \
+  test-t11-phasen.sh \
   test-t5-behavior.sh \
   test-t5-inventory.py; do
   echo
@@ -36,7 +37,7 @@ for test_script in \
 done
 echo
 if [ -n "$SKIPPED" ]; then
-  echo 'A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 — T-10 übersprungen (R fehlt), nicht bestanden'
+  echo 'A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 T-11 — T-10 übersprungen (R fehlt), nicht bestanden'
 else
-  echo 'A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 T-10'
+  echo 'A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 T-10 T-11'
 fi

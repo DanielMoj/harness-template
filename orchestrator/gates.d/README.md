@@ -10,7 +10,10 @@ Ein Gate erhält:
 - `ORCH`: absolutes Orchestrator-Verzeichnis,
 - `MILESTONE`, `ROUND`, `BASE_SHA`,
 - `GATE_ARTIFACT_DIR` für Bilder/Reports,
-- `GATES_PROGRESS_JSON` mit den Status bereits gelaufener Gates.
+- `GATES_PROGRESS_JSON` mit den Status bereits gelaufener Gates,
+- `GATES_DEFER_MUTATION` (1, wenn auf diesen Lauf einer nach QA folgt und
+  `MUT_ONLY_BEFORE_REVIEW=1` gilt) und `GATE_MUTATION_DEFERRED_FILE`, in die
+  ein Gate sein Skript einträgt, wenn es die Mutation zurückstellt.
 
 Exit 0 = pass, 1 = fail, 2 = error/Infrastructure. Die letzte nichtleere
 stdout-Zeile ist der Kurzbefund. Ausführliche Diagnose geht nach stdout oder
@@ -29,8 +32,16 @@ gewöhnliches `git add` die Kopie als 100644 ein; in einem frischen Klon wäre
 das Gate dann nicht aktiv.
 
 Für R-Pakete stehen die Kommandos der Wrapper unter `orchestrator/lib/`
-(`r-deps.R`, `r-tests.R`, `r-check.sh`, `r-mutation.R`); Konfiguration im
-Preset `projektierung/presets/r-paket/PRESET.md`.
+(`r-deps.R`, `r-tests.R`, `r-check.sh`, `r-mutation.R` mit der Wache
+`mut-watch.sh`); Konfiguration im Preset
+`projektierung/presets/r-paket/PRESET.md`.
+
+Vertrag von `86-mutgate` mit `MUT_CMD`: Bericht im Stryker-Schema nach
+`MUT_REPORT`; Exit 3 mit `unmutated.json` neben dem Bericht heißt roter
+unmutierter Vorlauf (fail ohne Flake-Rerun); bei `MUT_PRERUN_ONLY=1` nur der
+Vorlauf, grün ist Exit 0 ohne Bericht; optional `watch.json`
+(`{"killed_workers": n}`) von einer Wache für hängende Worker. Ein Kommando,
+das `MUT_PRERUN_ONLY` nicht kennt und voll rechnet, wird normal bewertet.
 
 Die Beispiele referenzieren ausschließlich `config.env`-Variablen und
 Repo-Dateien. Sie enthalten keinen Pfad und kein Kommando aus dem

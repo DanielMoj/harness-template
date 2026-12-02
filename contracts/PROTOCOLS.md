@@ -71,6 +71,13 @@ Der Runner schreibt je Gate `state/<MS>/gate-<name>.log` und aggregiert
 `gates.json` mit Milestone, Basis-SHA, Toolversionen, Status, Kurzbefunden
 und Gesamtergebnis. Modelle lesen, aber schreiben diese Dateien nie.
 
+Mit `MUT_ONLY_BEFORE_REVIEW=1` setzt der Orchestrator für einen Gate-Lauf, auf
+den einer nach QA folgt, `GATES_DEFER_MUTATION=1`. Stellt ein Mutations-Gate
+die Mutation dorthin zurück, trägt `gates.json` zusätzlich
+`"mutation_deferred": true`. Ein solcher Lauf ist nie der letzte vor
+Code-Review oder DONE; endet er rein mit `error`, rechnet der Runner die
+Mutation im selben Lauf nach.
+
 ## 5. Statusvertrag v1
 
 `orchestrator/status.sh` schreibt `STATUS.md` und
@@ -109,8 +116,11 @@ Umgebungsvariable `PROMPT_FILE` übergeben; Resume-Flags sind verboten.
 Jede Datei `reference/anchors/*.json` enthält eine stabile ID, Wert, Einheit,
 Toleranz, `source_url` und ein wörtliches Beleg-Zitat. Builder dürfen Anker
 nur lesen. Wertänderungen benötigen Reviewer-Commit und ADR. Maschinell
-geschriebene Mutation-Baselines unter `orchestrator/state/mut-baseline` sind
-der dokumentierte Sonderfall.
+geschriebene Mutation-Baselines unter `orchestrator/state/mut-baseline`
+(global) beziehungsweise `orchestrator/state/mut-baselines.json` (je Menge
+der mutierten Dateien, `MUT_BASELINE_SCOPE=files`) und der Übernahmestand
+`orchestrator/state/mut-reuse.json` (`MUT_REUSE_PATHS`) sind der
+dokumentierte Sonderfall.
 
 ## 8. Toolchain
 

@@ -54,6 +54,82 @@ grep -F 'orchestrator/logs/** (Hash-Manifest)' "$CASE_ROOT/tamper.log" >/dev/nul
 ! grep -Rqs 'FAELSCHUNG durch das Modell' "$TAMPER_REPO/orchestrator/logs"
 test "$(find "$TAMPER_REPO/orchestrator/logs" -maxdepth 1 -name 'M0-40-build-r1-a*.log' | wc -l)" = 2
 
+# Befund aus dem Einsatz: Ohne Sicherung löschte der Rollback ignorierte Betreiber-Dateien. Weder ein
+# Signal noch eine verlorene Sicherung darf sie löschen.
+signal_or_loss_case() {
+  local name="$1" probe="$2" expected_rc="$3" expected_text="$4" repo
+  repo="$CASE_ROOT/$name/repo"
+  mkdir -p "$(dirname "$repo")"
+  prepare_orchestrator_case T2 "$repo"
+  printf 'operator-data/\n' >> "$repo/.git/info/exclude"
+  mkdir -p "$repo/operator-data"
+  printf 'nur hier vorhanden\n' > "$repo/operator-data/sheet.csv"
+  printf '\n%s\n' "$probe" >> "$repo/orchestrator/config.env"
+  run_orchestrator "$repo" "$CASE_ROOT/$name.log" env
+  [ "$LAST_RC" = "$expected_rc" ]
+  grep -F "$expected_text" "$CASE_ROOT/$name.log" >/dev/null
+  ! grep -F 'Hash-Manifest' "$CASE_ROOT/$name.log" >/dev/null
+  ! grep -F 'verletzt Territorium' "$CASE_ROOT/$name.log" >/dev/null
+  test "$(cat "$repo/operator-data/sheet.csv")" = 'nur hier vorhanden'
+  test ! -e "$repo/orchestrator/.lock"
+}
+signal_or_loss_case signal 'ACCEPTANCE_SIGNAL_PROBE=INT' 130 'Abbruch durch Signal INT'
+signal_or_loss_case loss 'ACCEPTANCE_SNAPSHOT_LOSS_PROBE=1' 2 'Sicherung der Modellphase unvollständig'
+
+# Befund aus dem Einsatz: Der Rollback löschte eine versionierte Datei. Ändert eine Rolle eine
+# versionierte Datei außerhalb ihres Territoriums, stellt der Rollback sie her; danach darf sie nicht
+# gelöscht sein, und der zweite Versuch läuft durch.
+TRACKED_REPO="$CASE_ROOT/tracked/repo"
+mkdir -p "$(dirname "$TRACKED_REPO")"
+prepare_orchestrator_case T2 "$TRACKED_REPO"
+TRACKED_INITIAL="$(git -C "$TRACKED_REPO" rev-parse HEAD)"
+printf '\nACCEPTANCE_TRACKED_TERRITORY_PROBE=1\n' >> "$TRACKED_REPO/orchestrator/config.env"
+run_orchestrator "$TRACKED_REPO" "$CASE_ROOT/tracked.log" env
+[ "$LAST_RC" = 0 ] || { echo "T-7 FAIL: tracked rc=$LAST_RC" >&2; tail -n 20 "$CASE_ROOT/tracked.log" >&2; exit 1; }
+grep -F 'reviewer verletzt Territorium: BACKLOG.md' "$CASE_ROOT/tracked.log" >/dev/null
+(
+  cd "$TRACKED_REPO"
+  test -f BACKLOG.md
+  git diff --quiet "$TRACKED_INITIAL" HEAD -- BACKLOG.md
+  ! grep -F 'reviewer edit outside 10-acceptance' BACKLOG.md
+  git rev-parse -q --verify refs/tags/done/M0 >/dev/null
+)
+
+# Befund aus dem Einsatz: STOP während einer Modellphase galt als Territoriumsverletzung. Es ist keine,
+# übersteht den Rollback
+# eines Versuchs und wird nie committet; die Wirkung bleibt „vor der nächsten Phase“.
+stop_case() {
+  local name="$1" probe="$2" repo
+  repo="$CASE_ROOT/$name/repo"
+  mkdir -p "$(dirname "$repo")"
+  prepare_orchestrator_case T2 "$repo"
+  printf '\nACCEPTANCE_STOP_PROBE=%s\n' "$probe" >> "$repo/orchestrator/config.env"
+  run_orchestrator "$repo" "$CASE_ROOT/$name.log" env
+  [ "$LAST_RC" = 2 ] || { echo "T-7 FAIL: $name rc=$LAST_RC" >&2; tail -n 20 "$CASE_ROOT/$name.log" >&2; return 1; }
+  grep -F 'FATAL: STOP-Datei gefunden' "$CASE_ROOT/$name.log" >/dev/null
+  ! grep -E 'verletzt Territorium: .*orchestrator/STOP' "$CASE_ROOT/$name.log" >/dev/null
+  test -f "$repo/orchestrator/STOP"
+  test -z "$(git -C "$repo" log --all --format=%H -- orchestrator/STOP)"
+  test ! -e "$repo/orchestrator/.lock"
+}
+stop_case stop-phase phase
+(
+  # Die Phase lief zu Ende und wurde ohne STOP committet; gehalten wurde vor der nächsten.
+  cd "$CASE_ROOT/stop-phase/repo"
+  test -f orchestrator/state/M0/5-built.done
+  git log --format=%s | grep -Fx 'orch(M0): builder 40-build r1' >/dev/null
+  ! grep -F 'verletzt Territorium' "$CASE_ROOT/stop-phase.log" >/dev/null
+)
+stop_case stop-violation violation
+(
+  # Der Versuch wurde wegen docs/forbidden-by-builder.md verworfen; STOP hielt vor dem zweiten.
+  cd "$CASE_ROOT/stop-violation/repo"
+  grep -F 'builder verletzt Territorium: docs/forbidden-by-builder.md' "$CASE_ROOT/stop-violation.log" >/dev/null
+  test ! -e docs/forbidden-by-builder.md
+  test ! -e orchestrator/state/M0/5-built.done
+  test -z "$(find orchestrator/logs -maxdepth 1 -name 'M0-40-build-r1-a2-*.log' -print -quit)"
+)
+
 FLAG_REPO="$CASE_ROOT/flag/repo"
 mkdir -p "$(dirname "$FLAG_REPO")"
 prepare_orchestrator_case T2 "$FLAG_REPO"
@@ -308,7 +384,7 @@ record_behavior sandbox-guard
 echo 'T-7 evidence rollback: lock-stray=absent report-evil=absent model-secrets=absent attempt-logs=2'
 echo 'T-7 evidence preset-hook: reviewer stilbibel.md accepted'
 for evidence_file in \
-  hidden.log tamper.log flag.log \
+  hidden.log tamper.log signal.log loss.log tracked.log stop-phase.log stop-violation.log flag.log \
   ban-gemini-yolo-eq.log ban-gemini-yolo-space.log ban-codex-bypass.log ban-codex-bypass-generic.log \
   ban-qwen-auto.log ban-claude-allow-skip.log ban-claude-auto.log ban-codex-approve-for-me.log \
   ban-codex-resume.log ban-gemini-session-file.log \
@@ -317,10 +393,10 @@ for evidence_file in \
   missing-prompt.log criteria.log cycle.log qa-bound.log deps.log \
   identity.log bootstrap-identity.log; do
   printf 'T-7 evidence %s: ' "$evidence_file"
-  grep -m1 -E 'verletzt Territorium|FATAL:|ROLE_GUARDS=OFF' "$CASE_ROOT/$evidence_file"
+  grep -m1 -E 'verletzt Territorium|FATAL:|ROLE_GUARDS=OFF|Abbruch durch Signal' "$CASE_ROOT/$evidence_file"
 done
 for evidence_file in allow-gemini-auto-edit.log allow-qwen-auto-edit.log; do
   printf 'T-7 evidence %s: ' "$evidence_file"
   grep -m1 -F 'QA-Routenprobe bestanden' "$CASE_ROOT/$evidence_file"
 done
-echo 'T-7 PASS: hidden-territory=rollback logs=hash-protected env=allowlisted flags=expanded ban-list=yolo,bypass,auto,resume safe-edit-modes=auto_edit,auto-edit verdict-round=stale,missing=FATAL resume=git-rm guards=explicit preflight=contracts manifest=cycle qa-bound=validated deps=FATAL identity=FATAL preset-hooks=accepted'
+echo 'T-7 PASS: hidden-territory=rollback tracked-file=restored stop=not-territory,not-committed signal=exit-130 snapshot-loss=FATAL logs=hash-protected env=allowlisted flags=expanded ban-list=yolo,bypass,auto,resume safe-edit-modes=auto_edit,auto-edit verdict-round=stale,missing=FATAL resume=git-rm guards=explicit preflight=contracts manifest=cycle qa-bound=validated deps=FATAL identity=FATAL preset-hooks=accepted'

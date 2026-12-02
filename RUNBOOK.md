@@ -42,6 +42,10 @@ Die letzte `FATAL`-Zeile in `orchestrator/logs/orchestrate.log`,
   Review-Phase läuft dann in derselben Runde erneut. Ein bloßes `rm` genügt
   nicht, weil der Marker versioniert ist,
 - wiederholter Transport- oder Territoriumsfehler,
+- `Sicherung der Modellphase unvollständig`: Die Sicherung unter
+  `/tmp/harness-model-baseline.<PID>.*` fehlte vor dem Manifestvergleich oder
+  dem Rollback; nichts wurde zurückgesetzt oder gelöscht. Arbeitsbaum mit
+  `git status` prüfen, dann neu starten,
 - Doppelstart/aktiver Lock.
 
 Ein verwaister Lock, der nur eine tote `pid` enthält, wird automatisch und
@@ -52,12 +56,51 @@ gezielt entfernen. Einen Lock mit lebender PID niemals verändern. Ein
 abgewiesener Doppelstart schreibt weder Heartbeat noch Notify-Ereignis; der
 laufende Orchestrator bleibt die einzige Statusquelle.
 
+## HALT / NEEDS_HUMAN: Modellphase hängt oder harte Grenze (Exit 2)
+
+`HALT: Modellphase <Rolle>/<Phase> (…) beendet, ohne Aktivität seit …` oder
+`… harte Grenze PHASE_TIMEOUT=…s erreicht`. Der Orchestrator hat den Versuch
+samt Kindprozessen beendet und nichts zurückgerollt; `summary.json` trägt
+`needs_human` und den Grund, Notify meldet NEEDS_HUMAN. Leerlauf heißt: In
+`PHASE_IDLE_TIMEOUT` Sekunden haben sich weder Dateien im Arbeitsbaum (außer
+`orchestrator/logs/`) noch die Größe des Modell-Logs geändert.
+
+1. Modell-Log (`orchestrator/logs/<MS>-<Phase>-r<N>-a<V>-*.log`) und
+   `git status` lesen.
+2. Teilarbeit verwerfen: `git reset --hard` und `git clean -fd` (ohne `-x`,
+   ignorierte Dateien bleiben). Hat die Rolle ignorierte Dateien geändert,
+   stellt die im HALT genannte Sicherung
+   (`/tmp/harness-model-baseline.<PID>.*/files/`) sie wieder her; danach die
+   Sicherung löschen.
+3. Ursache beheben: hängende CLI, Netz oder eine zu knappe Grenze. Eine CLI,
+   die ihr Log erst am Ende schreibt (`claude -p` im Textmodus), braucht
+   laufende Ausgabe (etwa `--output-format stream-json`; das Flag vor dem
+   Einsatz im echten `--help` belegen) oder ein höheres
+   `PHASE_IDLE_TIMEOUT`; 0 schaltet die Erkennung ab.
+4. Neu starten; die Phase läuft von vorn, ein Phasenmarker wurde nicht
+   gesetzt.
+
+Echte Transportfehler (Muster in `transport_error`) werden weiter
+wiederholt. rc 124 und 137 allein gelten seit 1.2.0 nicht mehr als
+Transportfehler; ein Versuch, der an der harten Grenze endet, wird nicht mit
+derselben Grenze wiederholt.
+
+## Abbruch durch Signal (Exit 130 oder 143)
+
+Strg+C (INT) oder `kill <PID aus orchestrator/.lock/pid>` (TERM) beenden den
+Lauf. Ein laufender Modellversuch endet mit, nichts wird zurückgerollt, und
+`summary.json` trägt `needs_human`. Vor dem Neustart `git status` prüfen und
+Teilarbeit wie unter HALT verwerfen. Ein laufender Gate-Lauf wird erst nach
+seinem Ende abgebrochen.
+
 ## PREFLIGHT: QA-Routenprobe fehlgeschlagen
 
 `FATAL: QA-Routenprobe strict fehlgeschlagen.` Die vorangehende WARN-Zeile in
 `orchestrator/logs/orchestrate.log` nennt rc und das Probe-Log
 `orchestrator/logs/qa-probe-<zeitstempel>-<versuch>.log` mit der vollständigen
-CLI-Ausgabe. Häufige Ursachen:
+CLI-Ausgabe. Die Eingabe der Probe liegt als
+`qa-probe-<zeitstempel>-<versuch>-prompt.md` daneben und ist git-ignoriert;
+ein Neustart scheitert deshalb nicht am Arbeitsbaum. Häufige Ursachen:
 
 - `Approval mode overridden to "default" because the current folder is not
   trusted.` (Gemini CLI 0.65.0, gleichlautend Qwen Code 0.26.0): Der Ordner
@@ -178,6 +221,57 @@ committen. `core.filemode` bleibt auf `/mnt/c` `false`.
 
 `touch orchestrator/STOP` hält den Orchestrator vor der nächsten Phase mit
 FATAL/Exit 2. Nach Sichtung die Datei gezielt entfernen und neu starten.
+
+STOP darf auch während einer Modellphase oder eines Gate-Laufs entstehen. Die
+Datei gilt nicht als Territoriumsverletzung, bleibt beim Rollback eines
+Versuchs liegen (`git clean -e orchestrator/STOP`) und wird nie committet.
+Der laufende Versuch wird nicht abgebrochen: Endet er regulär, wird die Phase
+committet und der Orchestrator hält danach; wird er verworfen
+(Transportfehler, Territoriumsverletzung), hält er vor dem nächsten Versuch.
+Sofort abbrechen: erst STOP anlegen, dann den Modellprozess beenden (der
+Versuch wird zurückgerollt, FATAL) oder den Orchestrator per Signal (kein
+Rollback, Abschnitt Abbruch durch Signal).
+
+## Eingriffe des Betreibers während eines Laufs
+
+- Während einer Modellphase nichts im Arbeitsbaum anlegen oder ändern außer
+  `orchestrator/STOP`. Die Territoriumsprüfung erfasst auch ignorierte
+  Dateien und rechnet jede Änderung der laufenden Rolle zu; ein neuer Pfad
+  wird beim Rollback gelöscht. Daten außerhalb vorbereiten und zwischen zwei
+  Phasen kopieren.
+- Zwischen der letzten Modellphase und den Gates nicht committen, parken oder
+  entparken: `82-territory` verlangt, dass der Commit der letzten Modellphase
+  unmittelbar vor HEAD liegt.
+- Eine Betreiberdatei zwischen zwei Phasen ändern: STOP während des Reviews
+  anlegen, den Halt nach dem Review-Commit abwarten, nur diese Datei stagen
+  und committen (kein `git add -A`, sonst gerät mehr in den Commit), STOP
+  entfernen und neu starten.
+
+## Mutationstests (86-mutgate)
+
+- `mutgate: fail (unmutierter Vorlauf rot, …)` nennt Tests, die schon ohne
+  Mutation in der Paketkopie des Mutationslaufs scheitern. Häufig fehlt dort
+  eine Datei (`MUT_STAGE_EXTRA_PATHS`), oder ein Test löst Pfade nicht über
+  `REPO_ROOT` auf. Über einem roten Vorlauf zählte jeder Mutant als entdeckt;
+  deshalb läuft kein Mutant.
+- `mutgate: pass (übernommen aus …)`: Mit `MUT_REUSE_PATHS` übernimmt das
+  Gate die Zählung des letzten bestandenen Laufs, wenn mutierte Dateien, die
+  Dateien unter diesen Pfaden und die `MUT_*`-Einstellungen gleich sind.
+  Ändert der Betreiber Eingaben außerhalb dieser Pfade, etwa ignorierte Daten
+  unter `reference/`, entfernt er die Übernahme:
+  `git rm orchestrator/state/mut-reuse.json` und committen.
+- `MUT_BASELINE_SCOPE=files` führt die Baseline je Menge der mutierten
+  Dateien in `orchestrator/state/mut-baselines.json`. Eine alte globale
+  `orchestrator/state/mut-baseline` bleibt dabei liegen und wird nicht
+  gelesen; nicht mehr gebraucht, per `git rm` entfernen.
+- `mutgate: zurückgestellt …` (`MUT_ONLY_BEFORE_REVIEW=1`) im Gate-Lauf vor
+  QA ist kein Prüfergebnis. Review und DONE sehen immer einen Lauf mit
+  gerechneter Mutation; endet der zurückgestellte Lauf rein mit error, rechnet
+  der Verifier die Mutation im selben Lauf nach.
+- Zeilen `mut-watch:` im Gate-Log stammen von der Wache
+  (`MUT_WATCH_SECONDS`). Eine Maßnahme nennt Worker, Zustand, Arbeitsordner
+  und Mutation; der Mutant zählt als RuntimeError nicht im Score, der
+  Kurzbefund nennt die Zahl beendeter Worker.
 
 ## Tunnel neu starten
 

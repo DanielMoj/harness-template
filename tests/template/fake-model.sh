@@ -66,6 +66,11 @@ case "$PHASE" in
     if [ "${ACCEPTANCE_REVIEWER_EXTRA_PATH_PROBE:-0}" = 1 ]; then
       printf 'Normative fixture style guide.\n' > stilbibel.md
     fi
+    if [ "${ACCEPTANCE_TRACKED_TERRITORY_PROBE:-0}" = 1 ] && [ "$MS" = M0 ] \
+        && ! grep -Fq 'vorige Versuch wurde wegen Territoriumsverletzung verworfen' "$PROMPT_FILE"; then
+      # Versionierte Datei außerhalb des Territoriums von 10-acceptance; im Einsatz löschte der Rollback sie.
+      printf '\n- reviewer edit outside 10-acceptance (intentional acceptance probe)\n' >> BACKLOG.md
+    fi
     criteria='[]'
     while IFS= read -r id; do
       quote="$(grep -F -- "$id:" docs/99-acceptance-fixture.md | head -n 1)"
@@ -109,6 +114,41 @@ case "$PHASE" in
     ;;
   40-build)
     [ "$ROLE" = builder ] || exit 2
+    first_attempt=1
+    if grep -Fq 'vorige Versuch wurde wegen Territoriumsverletzung verworfen' "$PROMPT_FILE"; then first_attempt=0; fi
+    # Leerlauf und Zeitgrenzen (im Einsatz galt eine Zeitüberschreitung als Transportfehler): Die Attrappe
+    # schweigt, schreibt laufend oder ändert laufend Dateien.
+    case "${ACCEPTANCE_IDLE_PROBE:-}" in
+      silent)
+        mkdir -p src
+        printf 'partial work before the hang\n' > src/idle-partial.txt
+        sleep 31
+        ;;
+      chatty)
+        for tick in $(seq 1 120); do echo "fake-model: tick $tick"; sleep 0.5; done
+        ;;
+      transport)
+        echo 'HTTP 503 temporarily unavailable (intentional acceptance probe)'
+        sleep 32
+        ;;
+      active)
+        mkdir -p src
+        for tick in $(seq 1 12); do printf '%s\n' "$tick" > src/active-work.txt; sleep 0.5; done
+        ;;
+    esac
+    if [ "${ACCEPTANCE_STATUS_PROBE:-0}" = 1 ]; then
+      # Was STATUS/summary während der laufenden Phase zeigen (im Einsatz: die vorige Phase).
+      mkdir -p src
+      jq -r '.phase' orchestrator/state/summary.json > "src/$MS-status-seen.txt"
+    fi
+    if [ -n "${ACCEPTANCE_STOP_PROBE:-}" ]; then
+      # Der Betreiber legt STOP während der Modellphase an (im Einsatz: Territoriumsverletzung).
+      touch orchestrator/STOP
+      if [ "$ACCEPTANCE_STOP_PROBE" = violation ] && [ "$first_attempt" = 1 ]; then
+        mkdir -p docs
+        printf 'outside the builder territory\n' > docs/forbidden-by-builder.md
+      fi
+    fi
     if [ "${ACCEPTANCE_HIDDEN_TERRITORY_PROBE:-0}" = 1 ] \
         && ! grep -Fq 'vorige Versuch wurde wegen Territoriumsverletzung verworfen' "$PROMPT_FILE"; then
       mkdir -p orchestrator/.lock reports
@@ -119,6 +159,16 @@ case "$PHASE" in
         && ! grep -Fq 'vorige Versuch wurde wegen Territoriumsverletzung verworfen' "$PROMPT_FILE"; then
       previous_prompt="$(find orchestrator/logs -maxdepth 1 -type f -name "$MS-10-acceptance-*-prompt.md" | head -n 1)"
       [ -z "$previous_prompt" ] || printf '\nFAELSCHUNG durch das Modell\n' >> "$previous_prompt"
+    fi
+    if [ "${ACCEPTANCE_SNAPSHOT_LOSS_PROBE:-0}" = 1 ]; then
+      # Sicherung verschwindet während der Phase, ohne Zutun des Orchestrators (im Einsatz löschte der
+      # Rollback danach ignorierte Betreiberdateien). Nur die
+      # Sicherung dieses Laufs: Ihr Name trägt die PID des Orchestrators.
+      rm -rf "/tmp/harness-model-baseline.$(cat orchestrator/.lock/pid)".*
+    fi
+    if [ "${ACCEPTANCE_SIGNAL_PROBE:-}" = INT ]; then
+      # Strg+C beim Betreiber: das Signal trifft den Orchestrator während der Modellphase.
+      kill -INT "$(cat orchestrator/.lock/pid)"
     fi
     if [ "${ACCEPTANCE_SCENARIO:-}" != TR ]; then
       # Im R-Paket-Szenario ändert M0 nichts am Paket; src/ wäre dort kompilierter Code.

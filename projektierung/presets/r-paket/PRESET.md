@@ -5,8 +5,10 @@ Typbaustein für ein R-Paket in CRAN-Struktur (`DESCRIPTION`, `NAMESPACE`,
 Intake-Feld 4 ein R-Paket festlegt. Versionen werden nicht geschätzt; was hier
 als belegt steht, wurde am 23.10.2026 mit R 4.6.1, testthat 3.3.2, muttest
 0.3.0, Codex CLI 0.164.0, Claude Code 2.1.309, Gemini CLI 0.65.0 und Qwen Code
-0.26.0 ausgeführt. Der Selbsttest T-10 (`tests/template/test-t10-r-paket.sh`)
-fährt die markierten Konfigurationsblöcke dieses Dokuments unverändert aus.
+0.26.0 ausgeführt; die Ergänzungen der Fassung 1.2.0 am 29.11.2026 mit R
+4.6.1, testthat 3.3.2, muttest 0.3.0, callr 3.8.0 und mirai 2.7.3. Der
+Selbsttest T-10 (`tests/template/test-t10-r-paket.sh`) fährt die markierten
+Konfigurationsblöcke dieses Dokuments unverändert aus.
 
 ## Voraussetzungen
 
@@ -49,6 +51,9 @@ LINT_CMD='bash orchestrator/lib/r-check.sh'
 MUT_CMD='Rscript orchestrator/lib/r-mutation.R'
 MUT_SCOPE_REGEX='^R/.*\.R$'
 MUT_REPORT=reports/mutation/mutation.json
+MUT_FLAKE_MARGIN=5
+MUT_WATCH_SECONDS=1200
+MUT_REUSE_PATHS='DESCRIPTION NAMESPACE R inst data src tests orchestrator/lib/r-mutation.R'
 GATE_ERROR_CODES='2 126 127'
 ```
 
@@ -56,6 +61,29 @@ GATE_ERROR_CODES='2 126 127'
 fehlende Werkzeuge, Pakete oder Dateien mit Exit 2; das ist Infrastruktur und
 verbraucht keine Rework-Runde. Fachliche Fehlschläge enden mit Exit 1. Die
 Liste gilt global für alle Kommando-Gates.
+
+Die drei Mutationszeilen begrenzen den Aufwand, ohne eine Schwelle zu
+ändern: `MUT_FLAKE_MARGIN=5` lässt den Flake-Rerun nur bis fünf Punkte unter
+der Schwelle laufen (weiter darunter kann er das Ergebnis nicht drehen und
+kostet einen vollen Durchgang); `MUT_WATCH_SECONDS=1200` startet die Wache
+für hängende Worker (Abschnitt Mutationstests); `MUT_REUSE_PATHS` nennt
+alles, was in die Paketkopie geht, und den Adapter, damit ein Lauf mit
+unveränderten Eingaben die Zählung des letzten bestandenen übernimmt.
+
+Weitere Optionen, nicht im Block, weil sie vom Projekt abhängen:
+
+- `TEST_CMD='NOT_CRAN=true Rscript orchestrator/lib/r-tests.R'` lässt im
+  Test-Gate auch Tests mit `skip_on_cran()` laufen, wie `devtools::test()`.
+  Nur im Test-Gate: Der Mutationslauf bleibt ohne, und `LINT_CMD` prüft weiter
+  `--as-cran`.
+- `MUT_BASELINE_SCOPE=files`, wenn Meilensteine verschiedene Dateien
+  mutieren: Die Ratchet-Baseline gilt dann je Dateimenge statt für alle.
+- `MUT_ONLY_BEFORE_REVIEW=1` bei aktiver QA: Der Gate-Lauf vor QA rechnet nur
+  den unmutierten Vorlauf, die Mutation rechnet der Lauf nach QA. Preis: QA
+  sieht keine überlebenden Mutanten des aktuellen Stands; den roten Vorlauf
+  sieht sie weiter.
+- `MUT_TEST_EXCLUDE`, `MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR` und
+  `MUT_STAGE_EXTRA_PATHS` (Abschnitt Mutationstests).
 
 ## Toolchain
 
@@ -114,8 +142,11 @@ git ls-files -s orchestrator/gates.d/[0-9][0-9]-*.sh   # jede Zeile beginnt mit 
   `tests/testthat`, `tests/acceptance`, `tests/e2e` und `tests/fuzz` mit aus den
   Quellen geladenem Paket (`load_package = "source"`). Exit 1 bei jedem
   Fehlschlag oder Fehler, auch wenn das Laden des Pakets scheitert. Leere
-  Ordner werden übersprungen; enthält keiner Tests, ist das `fail`. Das Skript
-  liegt im Betreiber-Territorium, damit keine Modellrolle es ändern kann.
+  Ordner werden übersprungen; enthält keiner Tests, ist das `fail`. Ein Ordner
+  läuft auch nach mehr als zehn Fehlschlägen weiter
+  (`testthat.progress.max_fails = Inf`), damit eine rote Ursache nicht den
+  Stand aller späteren Tests verdeckt. Das Skript liegt im
+  Betreiber-Territorium, damit keine Modellrolle es ändern kann.
 - `lint` (`LINT_CMD`, `orchestrator/lib/r-check.sh`): `R CMD build` und
   `R CMD check --as-cran --no-manual` in einem temporären Verzeichnis außerhalb
   des Repos. Gebaut wird der Stand der versionierten Dateien; ignorierte Dateien
@@ -135,14 +166,37 @@ git ls-files -s orchestrator/gates.d/[0-9][0-9]-*.sh   # jede Zeile beginnt mit 
 Stryker-Schema: `files` → `mutants` mit `status`, `mutatorName` und
 `location.start.line`. Das ist genau das Format, das
 `orchestrator/gates.d/86-mutgate.sh.example` auswertet; der Adapter
-`orchestrator/lib/r-mutation.R` reicht den Bericht unverändert nach
-`MUT_REPORT` durch und erfindet keine Werte. Er
+`orchestrator/lib/r-mutation.R` reicht den Bericht nach `MUT_REPORT` durch,
+unverändert bis auf Mutanten über dem Zeitlimit (unten), und erfindet keine
+Werte. Er
 
 - mutiert nur die geänderten Dateien aus `MUT_FILES` (von 86-mutgate, Umfang
   `MUT_SCOPE_REGEX`),
 - arbeitet in einer schlanken Kopie des Pakets außerhalb des Repos
-  (`DESCRIPTION`, `NAMESPACE`, `R/`, `inst/`, `data/`, `src/` und die
-  Testordner), damit muttest nicht je Mutant das ganze Harness kopiert,
+  (`DESCRIPTION`, `NAMESPACE`, `R/`, `inst/`, `data/`, `src/`, die Testordner
+  und die Pfade aus `MUT_STAGE_EXTRA_PATHS`), damit muttest nicht je Mutant
+  das ganze Harness kopiert. Liest ein Test Dateien außerhalb dieser Kopie,
+  etwa Testdaten unter `tests/fixtures/`, gehören sie nach
+  `MUT_STAGE_EXTRA_PATHS`, oder der Test löst den Pfad über `REPO_ROOT` auf;
+  sonst bricht er in der Kopie ab,
+- lässt Testdateien aus, deren Testname (Dateiname ohne `test-` und `.R`) auf
+  `MUT_TEST_EXCLUDE` passt, etwa langsame Abnahmetests, die den Code nicht
+  berühren. Weniger Tests senken den Score höchstens,
+- führt vor dem ersten Mutanten den Testsatz einmal unmutiert aus. Scheitern
+  darin Tests, endet er mit Exit 3 und `unmutated.json`, und 86-mutgate meldet
+  `fail` mit den Testnamen: Über einem roten Vorlauf zählte jeder Mutant als
+  entdeckt. Mit `MUT_PRERUN_ONLY=1` (gesetzt von 86-mutgate bei
+  `MUT_ONLY_BEFORE_REVIEW=1`) endet er nach einem grünen Vorlauf ohne Mutanten,
+- führt die Tests jedes Mutanten in einem eigenen R-Prozess aus (callr). Mit
+  `MUT_TEST_TIMEOUT` endet dieser nach max(`MUT_TEST_TIMEOUT`,
+  ⌈`MUT_TEST_TIMEOUT_FACTOR` × Vorlauf⌉) Sekunden samt Kindprozessen (Faktor ab
+  1, Vorgabe 5); der Mutant steht dann als `Timeout` im Bericht und zählt als
+  entdeckt. Die eigene Grenze von muttest (600 s ab dem Einreihen, nicht ab
+  dem Start) ist aus; sie hätte in jedem Lauf über zehn Minuten späte
+  Mutanten als `RuntimeError` aus dem Score genommen,
+- gibt an muttest je Testdatei nur `file`, `test`, `failed`, `error` und den
+  Ordner zurück. muttest bewahrt jedes Ergebnis bis zum Ende im Steuerprozess
+  auf; mit der Spalte `result` waren das im Einsatz rund 18 MiB je Mutant,
 - zählt einen Mutanten als entdeckt, sobald ein Test eines der Ordner aus
   `MUT_TEST_DIRS` ihn bemerkt (Vorgabe: die vier Testordner der Rollen),
 - nimmt als Mutatoren die Operator- und Literalfamilien von muttest
@@ -152,13 +206,26 @@ Stryker-Schema: `files` → `mutants` mit `status`, `mutatorName` und
   `string_literals`, `index_mutations`),
 - läuft mit `MUT_WORKERS` parallelen R-Prozessen (Vorgabe 1).
 
+Wache für hängende Worker (`MUT_WATCH_SECONDS`, `MUT_WATCH_CPU` Vorgabe 90,
+`MUT_WATCH_MAXKILL` Vorgabe 5; Skript `orchestrator/lib/mut-watch.sh`, nur
+Linux und WSL): Im Einsatz hielt ein mirai-Worker rund zehn Stunden einen
+ganzen Lauf auf, mit Dauer-CPU ohne Kindprozess, also außerhalb der
+Testgrenze im Rahmencode von muttest (Kopieren, Rückgabe, Aufräumen). Rechnet
+ein Worker `MUT_WATCH_SECONDS` lang ohne Kindprozess zu mindestens
+`MUT_WATCH_CPU` Prozent selbst, beendet die Wache ihn und protokolliert
+Zustand, Arbeitsordner und Mutation im Gate-Log; muttest führt den Mutanten
+dann als `RuntimeError`, außerhalb des Scores, und der Kurzbefund nennt die
+Zahl. Endet der Steuerprozess, auch von außen, beendet sie übrige Worker
+samt Kindprozessen. Ein Hänger ohne CPU fällt ihr nicht auf.
+
 Unterschied zur muttest-Zusammenfassung: muttest zählt `RuntimeError`
 (Testfehler, Zeitüberschreitung) als entdeckt; 86-mutgate zählt wie Stryker
 nur `Killed` und `Timeout` als entdeckt und `RuntimeError` gar nicht. Der
 Gate-Score ist dadurch höchstens so hoch wie der von muttest gemeldete.
 Laufzeit: Jeder Mutant führt die gesamte Testmenge aus. Bei langen Testläufen
-`MUT_TEST_DIRS` einschränken oder `MUT_WORKERS` erhöhen; Schwellen bleiben
-unverändert.
+`MUT_TEST_EXCLUDE` setzen, `MUT_TEST_DIRS` einschränken oder `MUT_WORKERS`
+erhöhen; Schwellen bleiben unverändert. `MUT_REUSE_PATHS` erspart den Lauf
+ganz, wenn sich seit dem letzten bestandenen nichts geändert hat.
 
 ## Artefakte
 

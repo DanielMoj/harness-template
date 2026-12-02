@@ -32,6 +32,11 @@ export REPO_ROOT ORCH MILESTONE ROUND BASE_SHA
 export GATE_ARTIFACT_DIR="$OUT/shots"
 export GATES_PROGRESS_JSON="$OUT/.gates-progress.json"
 printf '{}\n' > "$GATES_PROGRESS_JSON"
+# MUT_ONLY_BEFORE_REVIEW: Bei GATES_DEFER_MUTATION=1 folgt auf diesen Lauf einer nach QA. Ein
+# Mutations-Gate, das die Mutation dorthin zurückstellt, trägt sein Skript in diese Datei ein.
+export GATES_DEFER_MUTATION="${GATES_DEFER_MUTATION:-0}"
+export GATE_MUTATION_DEFERRED_FILE="$OUT/.mutation-deferred"
+rm -f "$GATE_MUTATION_DEFERRED_FILE"
 
 GATES_JSON='{}'
 SUMMARIES_JSON='{}'
@@ -93,6 +98,27 @@ else
   done
 fi
 
+# Endet ein Lauf mit zurückgestellter Mutation rein mit error, folgt kein Lauf nach QA, und das Review
+# sähe keine gerechnete Mutation. Dann rechnet sie hier, im selben Lauf.
+MUTATION_DEFERRED=false
+if [ -s "$GATE_MUTATION_DEFERRED_FILE" ]; then
+  if [ "$FAIL_COUNT" -eq 0 ] && [ "$ERROR_COUNT" -gt 0 ]; then
+    mapfile -t DEFERRED_GATES < <(LC_ALL=C sort -u "$GATE_MUTATION_DEFERRED_FILE")
+    rm -f "$GATE_MUTATION_DEFERRED_FILE"
+    export GATES_DEFER_MUTATION=0
+    echo "verifier: Lauf rein error, kein Lauf nach QA folgt; zurückgestellte Mutation läuft jetzt"
+    for gate_script in "${DEFERRED_GATES[@]}"; do
+      for active in "${ACTIVE_GATES[@]}"; do
+        [ "$active" = "$gate_script" ] || continue
+        run_gate "$gate_script"
+        GATE_COUNT=$((GATE_COUNT-1))
+      done
+    done
+  fi
+  [ ! -s "$GATE_MUTATION_DEFERRED_FILE" ] || MUTATION_DEFERRED=true
+fi
+rm -f "$GATE_MUTATION_DEFERRED_FILE"
+
 if [ "$FAIL_COUNT" -gt 0 ]; then
   RESULT=fail; EXIT_CODE=1
 elif [ "$ERROR_COUNT" -gt 0 ]; then
@@ -121,7 +147,9 @@ jq -n \
   --argjson gates "$GATES_JSON" \
   --argjson summaries "$SUMMARIES_JSON" \
   --arg result "$RESULT" \
-  '{milestone:$milestone,round:$round,base:$base,baseRef:$baseRef,env:{ts:$ts,sha:$sha,bash:$bash,git:$git,toolchain:$toolchain},gates:$gates,summaries:$summaries,result:$result}' \
+  --argjson deferred "$MUTATION_DEFERRED" \
+  '{milestone:$milestone,round:$round,base:$base,baseRef:$baseRef,env:{ts:$ts,sha:$sha,bash:$bash,git:$git,toolchain:$toolchain},gates:$gates,summaries:$summaries,result:$result}
+   + (if $deferred then {mutation_deferred:true} else {} end)' \
   > "$TMP_JSON"
 mv "$TMP_JSON" "$OUT/gates.json"
 rm -f "$GATES_PROGRESS_JSON"

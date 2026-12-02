@@ -1,5 +1,248 @@
 # PROGRESS — Langzeitgedächtnis des Builders
 
+## Version 1.2.0 — 2026-11-29
+
+Auftrag des Betreibers: die allgemein nützlichen Harness-Änderungen aus dem
+ersten langen Einsatz des Presets `r-paket` übernehmen (Patch des Betreibers
+zu Signal, Sicherung der Phase und Test-Gate, die übrigen freigegebenen
+Punkte in neutraler Form), fünf Befunde zu Status, Zeitgrenzen, STOP und
+QA-Routenprobe beheben und die Punkte 4a–4f der Harness-Liste umsetzen. Die Vorlage bleibt projektneutral; jede Änderung an Orchestrator,
+Verifier, Gates oder `lib/` erhält einen Selbsttest; keine Prüfung, kein
+Guard und keine Schwelle wird abgeschwächt, neue Schalter wirken nur, wenn
+sie gesetzt sind.
+
+### Änderungen
+
+- Patch des Betreibers (`git apply --check -v` rc 0 für fünf Dateien, danach
+  `git apply` rc 0): Ein Signal beendet den Lauf ohne Rollback (Exit 130 oder
+  143); `require_snapshot` prüft vor Manifestvergleich und Rollback die
+  Sicherung der Phase und endet ohne sie mit FATAL, ohne etwas zu löschen;
+  das Test-Gate setzt `testthat.progress.max_fails = Inf`. Ergänzt: Die
+  Sicherung trägt die PID des Orchestrators im Namen, und die Verlustprobe
+  der Attrappe löscht nur die Sicherung des eigenen Laufs statt jeder
+  `/tmp/harness-model-baseline.*`; `on_signal` beendet einen laufenden
+  Modellversuch mit.
+- Rollback (Befund aus dem Einsatz: Der Rollback löschte eine versionierte
+  Datei): Versionierte Pfade kommen nicht mehr in die Löschliste.
+  `git reset --hard` stellt sie wieder her, das folgende `rm -f` löschte sie.
+- Status zu Beginn jeder Phase (Befund: `STATUS.md` und `summary.json`
+  zeigten bis zum Phasenende die vorige Phase): `refresh_status` zu Beginn
+  von `run_model` (vor der Sicherung) und von `run_gates`.
+- Leerlauf und harte Grenze (Befund: Eine hängende Phase lief bis
+  `PHASE_TIMEOUT` und galt dann als Transportfehler, mit Rollback und
+  Retry): Der Modellversuch läuft im Hintergrund unter Aufsicht
+  (`run_model_attempt`, `watch_model_attempt`). Leerlauf heißt:
+  `PHASE_IDLE_TIMEOUT` Sekunden lang (Vorgabe 2700, 0 = aus) ändert sich weder
+  eine Datei im Arbeitsbaum (ohne `.git` und `orchestrator/logs/`) noch die
+  Größe des Modell-Logs. `PHASE_TIMEOUT` bleibt die harte Grenze; ohne
+  `timeout`-Programm setzt die Aufsicht sie selbst durch. Beides endet mit
+  `HALT:`, NEEDS_HUMAN und Exit 2, ohne Rollback und ohne Retry; die
+  Sicherung der Phase bleibt unter `/tmp` zur Sichtung. `transport_error()`
+  wertet rc 124 und 137 nicht mehr; echte Transportmuster werden wie bisher
+  wiederholt.
+- STOP während einer Phase (Befund: galt als Territoriumsverletzung):
+  `orchestrator/STOP` ist von der Territoriumsprüfung ausgenommen, übersteht den Rollback (`git clean -e`) und ist in
+  `commit_phase` und `park` vom `git add` ausgeschlossen; es wirkt weiter vor
+  der nächsten Phase.
+- QA-Routenprobe (Befund: Ihre Eingabe machte den Arbeitsbaum für den
+  nächsten Start unsauber): Die Eingabe heißt
+  `qa-probe-<zeitstempel>-<versuch>-prompt.md`; `.gitignore` (auch die
+  Vorlage des Installers) enthält `orchestrator/logs/qa-probe-*.md`.
+- Status nach Laufende (4f; Befund: Der nächste Meilenstein stand als in
+  Arbeit): `status.sh` führt den nach „Lauf beendet“ nur abgeleiteten
+  nächsten Meilenstein als offen.
+- Adapter `orchestrator/lib/r-mutation.R`: unmutierter Vorlauf (rot: Exit 3
+  und `unmutated.json`), `MUT_PRERUN_ONLY`, Zeitlimit je Mutant über `callr`
+  (`MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR`), `MUT_TEST_EXCLUDE`,
+  `MUT_STAGE_EXTRA_PATHS`, `muttest(timeout = Inf)`, Abbruch nach Zeitlimit
+  im Bericht als Timeout. 4a: An muttest gehen nur die Spalten
+  `file,test,failed,error` und `dir`.
+- 4b: Wache `orchestrator/lib/mut-watch.sh` (`MUT_WATCH_SECONDS`, Vorgabe
+  aus, im Preset 1200): beendet mirai-Worker, die ohne Kindprozess mit hoher
+  CPU-Last im Rahmencode hängen, höchstens `MUT_WATCH_MAXKILL` Mal, und räumt
+  nach dem Steuerprozess auf. `watch.json` bringt die Zahl in den Kurzbefund.
+- `86-mutgate`: roter Vorlauf ist `fail` mit Testnamen, ohne Flake-Rerun;
+  `MUT_FLAKE_MARGIN`. 4c: `MUT_REUSE_PATHS`, Schlüssel über Dateien,
+  `MUT_*`-Einstellungen, Gate und Werkzeugversionen, Datensatz in
+  `orchestrator/state/mut-reuse.json`. 4e: `MUT_BASELINE_SCOPE=files`,
+  Schlüssel ist die sortierte Dateimenge, `orchestrator/state/mut-baselines.json`.
+- 4d: `MUT_ONLY_BEFORE_REVIEW=1`: Folgt auf einen Gate-Lauf einer nach QA,
+  prüft der erste nur den Vorlauf und stellt die Mutation zurück
+  (`GATES_DEFER_MUTATION`, `mutation_deferred` in `gates.json`). Endet dieser
+  Lauf rein mit error, holt der Verifier die Mutation im selben Lauf nach.
+  Der Orchestrator rechnet vor dem Review nach, falls der letzte Lauf noch
+  etwas zurückgestellt hat; DONE mit zurückgestellter Mutation ist FATAL.
+- Prompts 50 und 60: überlebende Mutanten aus `{{MUT_REPORT}}` als Befunde
+  mit Zeile und Mutator; im Rework neue Tests gegen sie.
+- Dokumentation: README, RUNBOOK (HALT, Signal, Eingriffe des Betreibers
+  während eines Laufs, Mutationstests), Preset `r-paket`,
+  `config.env.example`, `contracts/PROTOCOLS.md`,
+  `orchestrator/gates.d/README.md`; Version 1.2.0 in `CITATION.cff` und
+  `.zenodo.json`.
+- Selbsttests: T-11 neu; T-4, T-6, T-7, T-8, T-9 und T-10 erweitert.
+
+### Belege
+
+Rot-Proben: dieselben Szenarien wie in den neuen Tests, in einer sonst
+aktuellen Fixture-Kopie mit den Dateien aus `v1.1.1`
+(`git show v1.1.1:<pfad>`; für Probe 3 auch die alte `.gitignore`, deren
+neue Zeile die alte Namensform schon abdeckte):
+
+```text
+$ bash rotproben.sh <template>   # Prüfskript außerhalb des Repos, 2026-12-02 11:46
+== 1 Rollback: versionierte Datei außerhalb des Territoriums (T-7 tracked)
+rc=2
+WARN: reviewer verletzt Territorium: BACKLOG.md — genau ein Retry mit Hinweis
+FATAL: reviewer verletzt Territorium wiederholt: BACKLOG.md
+BACKLOG.md gelöscht
+
+== 2 STOP während 40-build (T-7 stop-phase)
+rc=2
+WARN: builder verletzt Territorium: orchestrator/STOP — genau ein Retry mit Hinweis
+FATAL: builder verletzt Territorium wiederholt: orchestrator/STOP
+
+== 3 zweiter Start nach gescheiterter QA-Routenprobe (T-6)
+rc=2
+FATAL: QA-Routenprobe strict fehlgeschlagen.
+rc=2
+FATAL: Arbeitsbaum vor Lauf nicht sauber: orchestrator/logs/qa-probe-20261202-114622-1.md
+
+== 4 Status nach „Lauf beendet“ mit MAX_MS_PER_RUN=1 (T-11 status, T-4)
+rc=0
+| M1 | Zweites Mini-Meilenstein laeuft gruen | 🔨 | Phase done · Runde 1 |
+
+== 5 Status während 40-build (T-11 status)
+rc=0
+summary.phase während 40-build: 30-plan-approved
+
+== 6 harte Grenze PHASE_TIMEOUT=4 bei laufender Ausgabe (T-11 idle-hard)
+rc=2
+WARN: Transportfehler builder/40-build rc=124 — Retry 1/1 in 0s; keine Runde verbraucht
+FATAL: builder/40-build rc=124; siehe /tmp/harness-rotprobe.tavFeT/hard/orchestrator/logs/M0-40-build-r1-a2-20261202-114637.log
+
+== 7 Leerlauf: Attrappe schreibt eine Datei und schweigt; PHASE_TIMEOUT=6 (T-11 idle-silent)
+rc=2
+WARN: Transportfehler builder/40-build rc=124 — Retry 1/1 in 0s; keine Runde verbraucht
+FATAL: builder/40-build rc=124; siehe /tmp/harness-rotprobe.tavFeT/idle/orchestrator/logs/M0-40-build-r1-a2-20261202-114649.log
+Teilarbeit zurückgerollt
+
+== 8 86-mutgate: rc 3 mit unmutated.json, ohne Bericht (T-8 mut2-red)
+alt rc=2: mutgate: Werkzeug starb vor der Mutation (rc=3, Report fehlt: reports/mutation/mutation.json)
+
+== 9 r-tests.R mit zwölf Fehlschlägen vor einer grünen Datei (T-10 many-fails)
+alt rc=1: r-tests: fail — 12 Tests in tests/testthat; 12 fehlgeschlagen, 0 Fehler, 0 übersprungen
+
+== 10 alter Adapter: roter Test im Satz, muttest-Grenze und Ergebnisspalten (T-10 Adapter)
+alt rc=0
+harness-probe-timeout: 6e+05 
+harness-probe-cols: file,context,test,nb,failed,skipped,error,warning,user,system,real,passed,result 
+Bericht trotz rotem Test: Killed 6
+
+real	0m44.169s
+```
+
+Am neuen Stand prüfen dieselben Szenarien die Tests im Gesamtlauf unten:
+`BACKLOG.md` nach dem Rollback wiederhergestellt (T-7 `tracked`); STOP ohne
+Verletzung, Halt vor der nächsten Phase (T-7 `stop-phase`); der zweite Start
+scheitert wieder an der Probe (T-6); M1 nach Laufende offen, während
+`40-build` zeigt `summary.json` `40-build` (T-11 `status`); HALT nach
+Leerlauf und harter Grenze ohne Retry, die Teilarbeit bleibt (T-11
+`idle-*`); `mutgate: fail` mit Testnamen (T-8 `mut2-red`); T-10 verlangt
+`r-tests: fail — 14 Tests in tests/testthat; 12 fehlgeschlagen, 0 Fehler,
+0 übersprungen`, `harness-probe-timeout: Inf`, die Spalten
+`file,test,failed,error,dir` und für den roten Vorlauf Exit 3.
+
+Referenzlauf vor jeder Änderung: `A6 PASS` für zwölf Prüfungen, 1 min 52 s.
+shellcheck meldete beim Betreiber gegenüber v1.1.1 fünf neue Warnungen,
+alle behoben. Vier am 29.11.: unbenutzte Schleifenvariablen in
+`orchestrator/orchestrate.sh` und `orchestrator/lib/mut-watch.sh`, ein
+unbenutztes `MUT2_LAST` und ein ungequotetes `done` als grep-Argument in
+T-8. Eine weitere bei der Nachprüfung am 02.12. mit shellcheck 0.11.0: ein
+ungequotetes `done` als Argument von `status.sh` in T-4 (SC1010). Hier ist
+shellcheck nicht installiert und lief nicht erneut.
+
+```text
+$ bash tests/template/run-all.sh   # Start 2026-12-02 12:03:52 CET; Auszug: Abschnittsköpfe, Ergebnis- und die neuen Belegzeilen
+===== test-t1-bootstrap.sh =====
+T-1 PASS: bootstrap=2 summary=contract-v1 repo-env=absent mcp-manifest=pinned secrets=isolated tunnel=0
+===== test-t2-rework.sh =====
+T-2 PASS: milestones=2 gates=2 red=1 rework=1 transport-retry=1 territory-retry=1 done=2 exit=0
+===== test-t3-ladder.sh =====
+T-3 PASS: rebuild=r4 arbiter=HUMAN arbiter-effort=reviewer-cmd parked=M0 escalation=present,resume=git-rm exit=3
+===== test-t4-ops.sh =====
+T-4 PASS: notify=DONE,PARKED watchdog=STALE double-start=isolated foreign-lock=FATAL status-precedence=parked status-after-run=next-open watchdog-exit=1
+===== ../../orchestrator/mcp/tests/test_allowlist.py =====
+test_allowlist: 72/72 OK
+===== test-t6-qa-autonomy.sh =====
+T-6 evidence probe: Approval mode overridden to "default" because the current folder is not trusted.
+T-6 PASS: qa=active qa-park=pre-round qa-probe=logged,strict-FATAL,input-ignored,restart-clean autonomy0=8-distinct-phases digit-free-ids=2
+===== test-t7-integrity.sh =====
+T-7 evidence signal.log: [20261202-120452] Abbruch durch Signal INT: kein Rollback; vor dem Neustart den Arbeitsbaum prüfen (git status).
+T-7 evidence loss.log: [20261202-120455] FATAL: Sicherung der Modellphase unvollständig (/tmp/harness-model-baseline.237810.5UcRDu, fehlt: Sicherungsverzeichnis oder Log-Manifest); nichts zurückgesetzt, nichts gelöscht. Arbeitsbaum prüfen.
+T-7 evidence tracked.log: [20261202-120456] WARN: reviewer verletzt Territorium: BACKLOG.md — genau ein Retry mit Hinweis
+T-7 evidence stop-phase.log: [20261202-120505] FATAL: STOP-Datei gefunden — vor der nächsten Phase angehalten.
+T-7 evidence stop-violation.log: [20261202-120508] WARN: builder verletzt Territorium: docs/forbidden-by-builder.md — genau ein Retry mit Hinweis
+T-7 PASS: hidden-territory=rollback tracked-file=restored stop=not-territory,not-committed signal=exit-130 snapshot-loss=FATAL logs=hash-protected env=allowlisted flags=expanded ban-list=yolo,bypass,auto,resume safe-edit-modes=auto_edit,auto-edit verdict-round=stale,missing=FATAL resume=git-rm guards=explicit preflight=contracts manifest=cycle qa-bound=validated deps=FATAL identity=FATAL preset-hooks=accepted
+===== test-t8-gates.sh =====
+T-8 evidence mut2-red: mutgate: fail (unmutierter Vorlauf rot, kein Mutant gelaufen; 1 Tests: tests/unit/test-a.R: a fails [fehlgeschlagen])
+T-8 evidence mut2-flake-off: mutgate: fail (score=62.5 required=65 baseline=n/a floor=50; 2.50 Punkte unter der Schwelle, mehr als MUT_FLAKE_MARGIN=0, ohne Flake-Rerun)
+T-8 evidence mut2-flake-far: mutgate: fail (score=62.5 required=82.5 baseline=n/a floor=50; 20.00 Punkte unter der Schwelle, mehr als MUT_FLAKE_MARGIN=5, ohne Flake-Rerun)
+T-8 evidence mut2-reuse-2: mutgate: pass (übernommen aus M0 r1, c23de53; score=62.5 required=60.50 baseline=62.5 floor=50)
+T-8 evidence mut2-reuse-approval: mutgate: pass (übernommen aus M0 r1, c23de53; score=71.43 required=60.50 baseline=71.43 floor=50)
+T-8 evidence mut2-scope-other: mutgate: pass (score=62.5 required=60 baseline=62.5 floor=50)
+T-8 evidence mut2-scope-global: mutgate: fail (score=62.5 required=98.00 baseline=100 floor=50; 35.50 Punkte unter der Schwelle, mehr als MUT_FLAKE_MARGIN=0, ohne Flake-Rerun)
+T-8 evidence mut2-defer: mutgate: zurückgestellt bis zum Gate-Lauf nach QA (MUT_ONLY_BEFORE_REVIEW; unmutierter Vorlauf grün)
+T-8 evidence defer-verifier: verifier: Lauf rein error, kein Lauf nach QA folgt; zurückgestellte Mutation läuft jetzt
+T-8 evidence watch: mut-watch: Worker 281561 rechnet seit 3s zu 102 % ohne Kindprozess: hängt im Rahmencode, wird beendet
+T-8 PASS: gate-error=2-retries-no-round rc5=fail mutgate=pass,ratchet-fail,error,red-prerun,flake-margin,reuse,baseline-scope,deferral trace=pass golden-adr=fail,pass territory-marker=current mut-watch=hung-worker,maxkill,cleanup
+===== test-t9-install.sh =====
+T-9 PASS: project-files=untouched merge=gitignore,gitattributes,Rbuildignore quellen=ignored katalog=versioned exec-bits=100755(filemode=false) fresh-clone=executable docs-conflict=reported dry-run=no-change idempotent=yes dirty=FATAL
+===== test-t10-r-paket.sh =====
+T-10 evidence reuse: mutgate: pass (übernommen aus M1 r1, 331a886; score=83.33 required=81.33 baseline=83.33 floor=50)
+T-10 evidence adapter: r-mutation: Zeitlimit je Mutant: 5 s (MUT_TEST_TIMEOUT=5 s, 1 × unmutierter Lauf = 1 s)
+T-10 evidence adapter timeouts: r-mutation: 1 Mutanten über dem Zeitlimit, im Bericht als Timeout
+T-10 evidence adapter columns: harness-probe-cols: file,test,failed,error,dir 
+T-10 PASS: install=tools/install-into.sh preset-blocks=config-env,toolchain m0=done gates=deps,lint,tests,trace,territory,mutgate,golden-adr R/=unchanged rbuildignore=complete r-tests=no-abort-after-10 mutation=muttest,score=83.33,fail@90,pass@65,reuse adapter=exclude,stage-extra,timeout,red-prerun,prerun-only,config-errors,timeout-inf,narrow-columns
+===== test-t11-phasen.sh =====
+T-11 evidence status: 40-build; | M1 | Zweites Mini-Meilenstein laeuft gruen | ⬜ | offen |
+T-11 evidence idle-silent: [20261202-120654] HALT: Modellphase builder/40-build (M0 r1, Versuch 1) beendet, ohne Aktivität seit 3s (PHASE_IDLE_TIMEOUT; weder Dateien im Arbeitsbaum noch das Modell-Log haben sich geändert). Kein
+T-11 evidence idle-hard: [20261202-120700] HALT: Modellphase builder/40-build (M0 r1, Versuch 1) beendet, harte Grenze PHASE_TIMEOUT=4s erreicht. Kein Rollback: Arbeitsbaum steht zur Sichtung; Sicherung der Phase unter /tmp/h
+T-11 evidence idle-transport: [20261202-120706] HALT: Modellphase builder/40-build (M0 r1, Versuch 1) beendet, harte Grenze PHASE_TIMEOUT=4s erreicht. Kein Rollback: Arbeitsbaum steht zur Sichtung; Sicherung der Phase unter /tmp/h
+T-11 evidence idle-hard-nobin: [20261202-120721] HALT: Modellphase builder/40-build (M0 r1, Versuch 1) beendet, harte Grenze PHASE_TIMEOUT=4s erreicht. Kein Rollback: Arbeitsbaum steht zur Sichtung; Sicherung der Phase unter /tmp/h
+T-11 evidence mut-off: call prerun=0 files=src/setup.txt;call prerun=0 files=src/setup.txt;call prerun=0 files=src/kapitel-eins.txt;call prerun=0 files=src/kapitel-eins.txt
+T-11 evidence mut-on: call prerun=1 files=src/setup.txt;call prerun=0 files=src/setup.txt;call prerun=1 files=src/kapitel-eins.txt;call prerun=0 files=src/kapitel-eins.txt
+T-11 evidence mut-on-noqa: call prerun=0 files=src/setup.txt;call prerun=0 files=src/kapitel-eins.txt
+T-11 evidence mut-on-error: call prerun=1 files=src/setup.txt;call prerun=0 files=src/setup.txt;call prerun=1 files=src/setup.txt;call prerun=0 files=src/setup.txt;call prerun=1 files=src/kapitel-eins.txt;call prerun=0 files=src/kapitel-eins.txt
+T-11 PASS: status=phase-start,gates,run-end-open idle=halt,no-rollback,no-retry hard-limit=halt,also-without-timeout-binary transport-pattern+124=no-retry active=not-idle mut-only-before-review=off,on,no-qa,pure-error
+===== test-t5-behavior.sh =====
+T-5B PASS: territory-enforcement flag-ban sandbox-guard lock-orphan qa-park mcp-allowlist executed
+===== test-t5-inventory.py =====
+T-5 PASS: target=versioned rows=112 static=101 behavior=6 omitted=5 categories=ORCH=12,AGENT=5,D12=64,PATCH=15,D14=7,NEW=9 exact-ids=PASS cross-file=PASS
+A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 T-10 T-11
+real	4m16.066s
+(Exit 0)
+```
+
+### Bekannte Schulden und offene Risiken
+
+- Ohne `timeout`-Programm beendet die Aufsicht nur den Hauptprozess des
+  Versuchs, keine Prozessgruppe.
+- Die Aufsicht tastet je ein Zehntel der kleineren Grenze ab, höchstens alle
+  60 s; Leerlauf wird bis zu einen Schritt später erkannt. Jeder Schritt
+  durchsucht den Arbeitsbaum mit `find -newer` bis zum ersten Treffer.
+- Der Ausschluss von STOP in `park()` ist vorsorglich; kein eigener Test.
+- Vertagt: ein Gate für einen vollen Mutationslauf über feste Dateien mit
+  Übernahme des Berichts aus `86-mutgate`; `notify.sh` sendet bei leerem
+  `NOTIFY_ENABLED`, obwohl das Log `NOTIFY=aus` meldet; Freigabeschlüssel
+  äquivalenter Mutanten mit Quellzeile; Archiv der Mutationsberichte je
+  Gate-Lauf; fehlende geschützte Eingaben vor den Gates als error; QA-Zitate
+  nur wörtlich mit Fundstelle.
+
+### Nächster klarer Einstiegspunkt
+
+Nach Commit, Tag `v1.2.0` und GitHub-Release: DOI der Fassung 1.2.0 in README
+(Zitieren) und `CITATION.cff` eintragen.
+
 ## Nachtrag 1.1.1 — 2026-10-23
 
 Auftrag des Betreibers: Lücke in `verdict()` schließen; das Verdict muss aus

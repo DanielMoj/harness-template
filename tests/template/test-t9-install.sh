@@ -72,6 +72,7 @@ grep -F 'Konflikt: AGENTS.md existiert im Zielrepo mit anderem Inhalt' "$CASE_RO
 head -n "$(wc -l < "$CASE_ROOT/originals/.gitignore")" "$PKG/.gitignore" | cmp -s - "$CASE_ROOT/originals/.gitignore"
 grep -Fx 'reference/quellen/' "$PKG/.gitignore" >/dev/null
 grep -Fx 'orchestrator/secrets.env' "$PKG/.gitignore" >/dev/null
+grep -Fx 'orchestrator/logs/qa-probe-*.md' "$PKG/.gitignore" >/dev/null
 grep -Fx '*.tar.gz' "$PKG/.gitignore" >/dev/null
 test "$(grep -cFx 'docs/' "$PKG/.gitignore")" = 1
 git -C "$PKG" check-ignore -q reference/quellen/text/probe.txt

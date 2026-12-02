@@ -48,10 +48,12 @@ phase_for() {
   fi
 }
 
+DERIVED_MS=0
 if [ -z "$ARG_MS" ]; then
   while IFS= read -r candidate; do
     if [ ! -f "$ORCH/state/$candidate/8-done.done" ]; then
       ARG_MS="$candidate"
+      DERIVED_MS=1
       break
     fi
   done < <(jq -r '.[].id' "$MILESTONES")
@@ -117,13 +119,19 @@ mv "$SUMMARY_TMP" "$ORCH/state/summary.json"
 DONE_N=0
 ROWS=""
 BAR=""
+# Nach „Lauf beendet“ ist der nächste Meilenstein nur abgeleitet und noch nicht in Arbeit. Befund aus
+# dem Einsatz: STATUS.md zeigte ihn nach Laufende als in Arbeit.
+ACTIVE_MS="$ARG_MS"
+if [ "$DERIVED_MS" = 1 ]; then
+  case "$ARG_PHASE" in done|idle) ACTIVE_MS="" ;; esac
+fi
 while IFS=$'\t' read -r id title; do
   st="$ORCH/state/$id"
   if [ -f "$st/8-done.done" ]; then
     icon="✅"; BAR="${BAR}▓"; DONE_N=$((DONE_N+1)); detail="fertig"
   elif [ -f "$st/parked" ]; then
     icon="⛔"; BAR="${BAR}✖"; detail="PARKED: $(head -c 160 "$st/parked")"
-  elif [ "$id" = "$ARG_MS" ]; then
+  elif [ "$id" = "$ACTIVE_MS" ]; then
     icon="🔨"; BAR="${BAR}▒"; detail="Phase $ARG_PHASE · Runde $ROUND"
   else
     icon="⬜"; BAR="${BAR}░"; detail="offen"

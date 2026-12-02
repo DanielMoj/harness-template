@@ -28,6 +28,11 @@ HALT_REQUESTED=0
 PHASE_COUNT=0
 OWNERSHIP_SNAPSHOT=""
 ACTIVE_MODEL_LOG=""
+MODEL_PID=""
+MODEL_GROUP=0
+MODEL_WATCH_PID=""
+ATTEMPT_RC=0
+ATTEMPT_HALT=""
 declare -A OWNERSHIP_BEFORE=()
 declare -A OWNERSHIP_ARTIFACT_BEFORE=()
 declare -a OWNERSHIP_REMOVE=()
@@ -57,6 +62,7 @@ case "$AUTONOMY_LEVEL" in
 esac
 
 PHASE_TIMEOUT="${PHASE_TIMEOUT:-3600}"
+PHASE_IDLE_TIMEOUT="${PHASE_IDLE_TIMEOUT:-2700}"
 MAX_ROUNDS_PLAN="${MAX_ROUNDS_PLAN:-2}"
 MAX_ROUNDS_REWORK="${MAX_ROUNDS_REWORK:-8}"
 REBUILD_ROUND="${REBUILD_ROUND:-4}"
@@ -72,6 +78,7 @@ QA_PROBE_TIMEOUT="${QA_PROBE_TIMEOUT:-180}"
 QA_PROBE_SLEEP="${QA_PROBE_SLEEP:-300}"
 REBUILD_PATHS="${REBUILD_PATHS:-src tools tests/unit tests/properties}"
 ROLE_GUARDS="${ROLE_GUARDS:-on}"
+MUT_ONLY_BEFORE_REVIEW="${MUT_ONLY_BEFORE_REVIEW:-}"
 ARTIFACT_ALLOWLIST="$ORCH/artifact-paths.allowlist"
 
 notify_event() {
@@ -94,6 +101,16 @@ fatal() {
   exit 2
 }
 
+# Halt ohne Rollback mit Betreiberbedarf: Der Arbeitsbaum bleibt zur Sichtung stehen. Befund aus dem
+# Einsatz: Eine hängende Phase lief bis PHASE_TIMEOUT und galt dann als Transportfehler (Rollback, Retry).
+halt_human() {
+  local reason="$*"
+  log "HALT: $reason"
+  refresh_status "$reason" 2 true
+  notify_event NEEDS_HUMAN "$reason"
+  exit 2
+}
+
 release_lock() {
   if [ -n "$OWNERSHIP_SNAPSHOT" ] && [ -d "$OWNERSHIP_SNAPSHOT" ]; then
     rm -rf -- "$OWNERSHIP_SNAPSHOT"
@@ -106,7 +123,20 @@ release_lock() {
   fi
   LOCK_HELD=0
 }
-trap release_lock EXIT INT TERM
+# Ein Signal beendet den Lauf. Ohne exit liefe er nach dem Aufräumen ohne Sicherung weiter. Befund aus
+# dem Einsatz: Ohne Sicherung löschte der Rollback ignorierte Betreiberdateien.
+on_signal() {
+  local name="$1" code="$2"
+  trap - INT TERM
+  # Ein laufender Modellversuch endet mit; er läuft im Hintergrund und bliebe sonst verwaist zurück.
+  stop_model_attempt
+  log "Abbruch durch Signal $name: kein Rollback; vor dem Neustart den Arbeitsbaum prüfen (git status)."
+  refresh_status "Abbruch durch Signal $name" "$code" true
+  exit "$code"
+}
+trap release_lock EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 
 acquire_lock() {
   local lock="$ORCH/.lock" candidate oldpid="" foreign=""
@@ -235,6 +265,7 @@ preflight() {
     || fatal "git user.email fehlt; vor dem Lauf mit 'git config user.email <Adresse>' setzen."
 
   require_uint PHASE_TIMEOUT "$PHASE_TIMEOUT"
+  require_uint PHASE_IDLE_TIMEOUT "$PHASE_IDLE_TIMEOUT"
   require_uint MAX_ROUNDS_PLAN "$MAX_ROUNDS_PLAN"
   require_uint MAX_ROUNDS_REWORK "$MAX_ROUNDS_REWORK"
   require_uint REBUILD_ROUND "$REBUILD_ROUND"
@@ -243,6 +274,7 @@ preflight() {
   require_uint MAX_MS_PER_RUN "$MAX_MS_PER_RUN"
 
   case "$ROLE_GUARDS" in on|off) ;; *) fatal "ROLE_GUARDS muss on oder off sein." ;; esac
+  case "$MUT_ONLY_BEFORE_REVIEW" in ''|0|1) ;; *) fatal "MUT_ONLY_BEFORE_REVIEW muss leer, 0 oder 1 sein (ist '$MUT_ONLY_BEFORE_REVIEW')." ;; esac
   if [ -n "$QA_REQUIRED_FROM" ]; then
     jq -e --arg id "$QA_REQUIRED_FROM" 'any(.[]; .id==$id)' "$MILESTONES" >/dev/null \
       || fatal "QA_REQUIRED_FROM ist keine Meilenstein-ID des Manifests: $QA_REQUIRED_FROM"
@@ -288,13 +320,16 @@ preflight() {
 
   CURRENT_PHASE=preflight
   refresh_status
-  log "CONFIG: AUTONOMY=$AUTONOMY_LEVEL PLAN<=$MAX_ROUNDS_PLAN REWORK<=$MAX_ROUNDS_REWORK REBUILD@r$REBUILD_ROUND ARBITER+$ARBITER_EXTRA_ROUNDS TIMEOUT=$PHASE_TIMEOUT RETRY=${RETRY_MAX}x/${RETRY_SLEEP}s GATE_ERROR_RETRIES=$GATE_ERROR_RETRIES MAX_MS=$MAX_MS_PER_RUN QA=$QA_ENABLED(ab ${QA_REQUIRED_FROM:-nie}) ROLE_GUARDS=$([ "$ROLE_GUARDS" = off ] && echo OFF || echo on) NOTIFY=$([ "$NOTIFY_ENABLED" = 1 ] && [ -n "${NOTIFY_URL:-}" ] && echo an || echo aus) BUILDER=${BUILDER_CMD%% *} REVIEWER=${REVIEWER_CMD%% *}"
+  log "CONFIG: AUTONOMY=$AUTONOMY_LEVEL PLAN<=$MAX_ROUNDS_PLAN REWORK<=$MAX_ROUNDS_REWORK REBUILD@r$REBUILD_ROUND ARBITER+$ARBITER_EXTRA_ROUNDS TIMEOUT=$PHASE_TIMEOUT IDLE=$PHASE_IDLE_TIMEOUT RETRY=${RETRY_MAX}x/${RETRY_SLEEP}s GATE_ERROR_RETRIES=$GATE_ERROR_RETRIES MAX_MS=$MAX_MS_PER_RUN QA=$QA_ENABLED(ab ${QA_REQUIRED_FROM:-nie}) ROLE_GUARDS=$([ "$ROLE_GUARDS" = off ] && echo OFF || echo on) NOTIFY=$([ "$NOTIFY_ENABLED" = 1 ] && [ -n "${NOTIFY_URL:-}" ] && echo an || echo aus) BUILDER=${BUILDER_CMD%% *} REVIEWER=${REVIEWER_CMD%% *}"
 
   if [ "$QA_ENABLED" = 1 ] && [ "$QA_PROBE_STRICT" = 1 ]; then
-    local attempt=1 probe_file probe_log probe_out rc
+    local attempt=1 probe_stamp probe_file probe_log probe_out rc
     while [ "$attempt" -le "$QA_PROBE_RETRIES" ]; do
-      probe_file="$ORCH/logs/qa-probe-$(TS)-$attempt.md"
-      probe_log="${probe_file%.md}.log"
+      # Eingabe als *-prompt.md wie jedes Promptarchiv, also git-ignoriert. Befund aus dem Einsatz: Die
+      # frühere Eingabe qa-probe-<zeit>-<n>.md machte den Baum für den nächsten Start unsauber.
+      probe_stamp="$(TS)"
+      probe_file="$ORCH/logs/qa-probe-$probe_stamp-$attempt-prompt.md"
+      probe_log="$ORCH/logs/qa-probe-$probe_stamp-$attempt.log"
       printf '%s\n' "Antworte nur: OK" > "$probe_file"
       build_model_env QA "$probe_file"
       if command -v timeout >/dev/null 2>&1; then
@@ -317,22 +352,30 @@ preflight() {
 }
 
 render_prompt() {
-  local prompt="$1" ms="$2" round="$3" dispute_phase="${4:-code}" criteria
+  local prompt="$1" ms="$2" round="$3" dispute_phase="${4:-code}" criteria report
   criteria="$(jq -er --arg id "$ms" '.[] | select(.id==$id) | .criteriaRef | join(" ")' "$MILESTONES")" \
     || return 1
+  # Der Berichtspfad ist frei konfigurierbar; \, & und # wären in der sed-Ersetzung Sonderzeichen.
+  report="${MUT_REPORT:-reports/mutation/mutation.json}"
+  report="${report//\\/\\\\}"
+  report="${report//&/\\&}"
+  report="${report//#/\\#}"
   sed \
     -e "s#{{MS}}#$ms#g" \
     -e "s#{{ROUND}}#$round#g" \
     -e "s#{{CRITERIA}}#$criteria#g" \
     -e "s#{{DISPUTE_PHASE}}#$dispute_phase#g" \
+    -e "s#{{MUT_REPORT}}#$report#g" \
     "$ORCH/prompts/$prompt" \
     || return 1
   printf '\n%s\n' "Git-Hinweis: Der Orchestrator committet nach der Territoriumsprüfung. Führe selbst keine Git-Kommandos aus."
 }
 
+# Nur echte Transportmuster zählen. rc 124 (harte Grenze) und 137 sind keine Transportfehler mehr
+# (Befund aus dem Einsatz: Zeitüberschreitungen liefen in Rollback und Retry); den Aufruf mit rc
+# behalten die Aufrufer der Lesbarkeit halber bei.
 transport_error() {
-  local rc="$1" log_file="$2"
-  case "$rc" in 124|137) return 0 ;; esac
+  local log_file="$2"
   tail -c 4000 "$log_file" 2>/dev/null | grep -Eqi \
     'rate[ -]?limit|too many requests|status(:| code)? 5[0-9][0-9]|HTTP/[0-9.]+ 5[0-9][0-9]|502 Bad Gateway|503|504|overloaded|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang ?up|quota|temporar(il)?y unavailable|connection (reset|closed|refused)'
 }
@@ -341,6 +384,7 @@ rollback_attempt() {
   local base="$1"
   git reset --hard "$base" -q || fatal "Rollback auf $base fehlgeschlagen."
   git clean -qfd -e config.env -e secrets.env -e toolchain.json -e orchestrator/logs/ -e orchestrator/.lock/ \
+    -e orchestrator/STOP \
     || fatal "Bereinigung nach Modellversuch fehlgeschlagen."
 }
 
@@ -369,7 +413,9 @@ all_untracked_paths() {
 changed_paths() {
   local path
   while IFS= read -r -d '' path; do
-    case "$path" in orchestrator/logs/*) continue ;; esac
+    # orchestrator/STOP setzt der Betreiber, auch während einer Modellphase; keine Modelländerung. Befund
+    # aus dem Einsatz: STOP während einer Phase galt als Territoriumsverletzung.
+    case "$path" in orchestrator/logs/*|orchestrator/STOP) continue ;; esac
     artifact_path_allowed "$path" && continue
     printf '%s\0' "$path"
   done < <({ git diff --name-only -z HEAD; all_untracked_paths; } | sort -zu)
@@ -422,7 +468,8 @@ restore_phase_logs() {
 snapshot_worktree() {
   local path
   [ -z "$OWNERSHIP_SNAPSHOT" ] || rm -rf -- "$OWNERSHIP_SNAPSHOT"
-  OWNERSHIP_SNAPSHOT="$(mktemp -d /tmp/harness-model-baseline.XXXXXX)"
+  # Die PID im Namen ordnet die Sicherung ihrem Lauf zu, etwa nach einem Halt.
+  OWNERSHIP_SNAPSHOT="$(mktemp -d "/tmp/harness-model-baseline.$$.XXXXXX")"
   mkdir -p "$OWNERSHIP_SNAPSHOT/files"
   OWNERSHIP_BEFORE=()
   OWNERSHIP_ARTIFACT_BEFORE=()
@@ -446,8 +493,30 @@ snapshot_worktree() {
   done
 }
 
+# Rollback und Hash-Vergleich setzen eine vollständige Sicherung voraus. Fehlt sie,
+# wäre eine Territoriumsmeldung falsch und das Löschen ungesicherter Pfade endgültig. Befund aus dem
+# Einsatz: Ohne Sicherung löschte der Rollback ignorierte Betreiberdateien.
+require_snapshot() {
+  local path missing=""
+  if [ -z "$OWNERSHIP_SNAPSHOT" ] || [ ! -d "$OWNERSHIP_SNAPSHOT/files" ] \
+      || [ ! -f "$OWNERSHIP_SNAPSHOT/protected-logs.sha256" ]; then
+    missing="Sicherungsverzeichnis oder Log-Manifest"
+  else
+    for path in "${!OWNERSHIP_BEFORE[@]}"; do
+      [ "${OWNERSHIP_BEFORE[$path]}" != missing ] || continue
+      if [ ! -e "$OWNERSHIP_SNAPSHOT/files/$path" ] && [ ! -L "$OWNERSHIP_SNAPSHOT/files/$path" ]; then
+        missing="$path"
+        break
+      fi
+    done
+  fi
+  [ -n "$missing" ] || return 0
+  fatal "Sicherung der Modellphase unvollständig (${OWNERSHIP_SNAPSHOT:-kein Verzeichnis}, fehlt: $missing); nichts zurückgesetzt, nichts gelöscht. Arbeitsbaum prüfen."
+}
+
 restore_worktree() {
   local base="$1" path saved
+  require_snapshot
   rollback_attempt "$base"
   for path in "${OWNERSHIP_REMOVE[@]}"; do
     [ -n "$path" ] || continue
@@ -463,6 +532,7 @@ restore_worktree() {
       mkdir -p "$(dirname "$path")"
       cp -a -- "$saved" "$path"
     else
+      # Nach require_snapshot nur Pfade, die schon vor der Phase fehlten.
       rm -f -- "$path"
     fi
   done
@@ -538,7 +608,10 @@ ownership_check() {
     [ "$before" != __clean__ ] && [ "$before" = "$now" ] && continue
     if ! path_allowed "$role" "$phase" "$ms" "$path"; then
       OWNERSHIP_BAD="${OWNERSHIP_BAD}${OWNERSHIP_BAD:+ }$path"
-      [ "$before" != __clean__ ] || OWNERSHIP_REMOVE+=("$path")
+      # Nur unversionierte Pfade merken: Versionierte stellt git reset --hard im Rollback wieder her,
+      # ein anschließendes rm -f löschte sie (Befund aus dem Einsatz).
+      [ "$before" != __clean__ ] || git ls-files --error-unmatch -- "$path" >/dev/null 2>&1 \
+        || OWNERSHIP_REMOVE+=("$path")
     fi
   done
 
@@ -581,6 +654,125 @@ build_model_env() {
   done
 }
 
+# Beendet einen Modellversuch samt Kindprozessen: TERM, nach 10 s KILL. Mit timeout ist der Versuch
+# eine eigene Prozessgruppe; timeout gibt TERM an sie weiter.
+end_model_process() {
+  local pid="$1"
+  kill -TERM "$pid" 2>/dev/null || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 1
+  done
+  if [ "$MODEL_GROUP" = 1 ]; then
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  fi
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# Aufsicht neben einem laufenden Modellversuch (Hintergrund-Subshell). Ändern sich PHASE_IDLE_TIMEOUT
+# Sekunden lang weder Dateien im Arbeitsbaum (außer .git und orchestrator/logs/) noch die Größe des
+# Modell-Logs, schreibt sie "idle" nach $3 und beendet den Versuch. Ohne timeout-Programm setzt sie
+# auch PHASE_TIMEOUT durch ("timeout").
+watch_model_attempt() {
+  local pid="$1" log_file="$2" halt_file="$3" stamp="$3.stamp" step nap="" started now last_active size last_size
+  set +e
+  trap '[ -z "$nap" ] || kill "$nap" 2>/dev/null; exit 0' TERM
+  # Abtastung je ein Zehntel der kleineren Grenze, 1 bis 60 s.
+  step="$PHASE_TIMEOUT"
+  if [ "$PHASE_IDLE_TIMEOUT" -gt 0 ] && [ "$PHASE_IDLE_TIMEOUT" -lt "$step" ]; then step="$PHASE_IDLE_TIMEOUT"; fi
+  step=$((step / 10))
+  [ "$step" -ge 1 ] || step=1
+  [ "$step" -le 60 ] || step=60
+  started="$(date +%s)"
+  last_active="$started"
+  last_size="$(stat -c %s -- "$log_file" 2>/dev/null || echo 0)"
+  : > "$stamp"
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$step" &
+    nap=$!
+    wait "$nap"
+    nap=""
+    kill -0 "$pid" 2>/dev/null || break
+    now="$(date +%s)"
+    size="$(stat -c %s -- "$log_file" 2>/dev/null || echo 0)"
+    if [ "$size" != "$last_size" ] \
+        || [ -n "$(find "$REPO_ROOT" \( -path "$REPO_ROOT/.git" -o -path "$ORCH/logs" \) -prune -o -newer "$stamp" -print -quit 2>/dev/null)" ]; then
+      last_size="$size"
+      last_active="$now"
+      : > "$stamp"
+    fi
+    # Ohne timeout-Programm setzt die Aufsicht die harte Grenze durch; mit ihm nur, wenn der Versuch
+    # TERM von timeout 30 s lang übersteht (timeout läuft ohne -k).
+    if { [ "$MODEL_GROUP" = 0 ] && [ $((now - started)) -ge "$PHASE_TIMEOUT" ]; } \
+        || [ $((now - started)) -ge $((PHASE_TIMEOUT + 30)) ]; then
+      printf 'timeout\n' > "$halt_file"
+      end_model_process "$pid"
+      break
+    fi
+    if [ "$PHASE_IDLE_TIMEOUT" -gt 0 ] && [ $((now - last_active)) -ge "$PHASE_IDLE_TIMEOUT" ]; then
+      printf 'idle\n' > "$halt_file"
+      end_model_process "$pid"
+      break
+    fi
+  done
+  exit 0
+}
+
+stop_model_watch() {
+  [ -n "$MODEL_WATCH_PID" ] || return 0
+  kill -TERM "$MODEL_WATCH_PID" 2>/dev/null || true
+  wait "$MODEL_WATCH_PID" 2>/dev/null || true
+  MODEL_WATCH_PID=""
+}
+
+# Für on_signal: beendet einen laufenden Versuch und seine Aufsicht.
+stop_model_attempt() {
+  [ -n "$MODEL_PID" ] || return 0
+  end_model_process "$MODEL_PID"
+  wait "$MODEL_PID" 2>/dev/null || true
+  MODEL_PID=""
+  stop_model_watch
+}
+
+# Ein Modellversuch im Hintergrund unter Aufsicht. PHASE_TIMEOUT bleibt die harte Grenze.
+# Ergebnis: ATTEMPT_RC und ATTEMPT_HALT (leer, idle oder timeout).
+run_model_attempt() {
+  local cmd="$1" log_file="$2" halt_file="$OWNERSHIP_SNAPSHOT/attempt-halt"
+  ATTEMPT_RC=0
+  ATTEMPT_HALT=""
+  rm -f -- "$halt_file"
+  if command -v timeout >/dev/null 2>&1; then
+    MODEL_GROUP=1
+    timeout "$PHASE_TIMEOUT" env -i "${MODEL_ENV[@]}" bash -c "$cmd" > "$log_file" 2>&1 &
+  else
+    MODEL_GROUP=0
+    env -i "${MODEL_ENV[@]}" bash -c "$cmd" > "$log_file" 2>&1 &
+  fi
+  MODEL_PID=$!
+  watch_model_attempt "$MODEL_PID" "$log_file" "$halt_file" &
+  MODEL_WATCH_PID=$!
+  if wait "$MODEL_PID"; then ATTEMPT_RC=0; else ATTEMPT_RC=$?; fi
+  MODEL_PID=""
+  stop_model_watch
+  if [ -s "$halt_file" ]; then
+    ATTEMPT_HALT="$(cat "$halt_file")"
+  elif [ "$MODEL_GROUP" = 1 ] && [ "$ATTEMPT_RC" = 124 ]; then
+    ATTEMPT_HALT=timeout
+  fi
+}
+
+# Harte Grenze oder Leerlauf: kein Retry, kein Rollback; die Sicherung bleibt für die Sichtung erhalten.
+halt_attempt() {
+  local role="$1" phase="$2" ms="$3" round="$4" attempt="$5" log_file="$6" kind="$7" cause keep
+  case "$kind" in
+    idle) cause="ohne Aktivität seit ${PHASE_IDLE_TIMEOUT}s (PHASE_IDLE_TIMEOUT; weder Dateien im Arbeitsbaum noch das Modell-Log haben sich geändert)" ;;
+    *) cause="harte Grenze PHASE_TIMEOUT=${PHASE_TIMEOUT}s erreicht" ;;
+  esac
+  keep="$OWNERSHIP_SNAPSHOT"
+  OWNERSHIP_SNAPSHOT=""
+  halt_human "Modellphase $role/$phase ($ms r$round, Versuch $attempt) beendet, $cause. Kein Rollback: Arbeitsbaum steht zur Sichtung; Sicherung der Phase unter $keep; Log ${log_file#"$REPO_ROOT/"}"
+}
+
 run_model() {
   local role="$1" prompt="$2" phase="$3" ms="$4" round="${5:-1}" dispute="${6:-code}"
   stop_check
@@ -591,6 +783,13 @@ run_model() {
     qa) cmd="$QA_CMD" ;;
     *) fatal "unbekannte Rolle: $role" ;;
   esac
+
+  # STATUS.md und summary.json zeigen die laufende Phase (Befund aus dem Einsatz: Sie zeigten bis zum
+  # Phasenende die vorige). Vor der Sicherung, damit die Territoriumsprüfung die neue Fassung als
+  # Ausgangsstand sieht.
+  CURRENT_MS="$ms"
+  CURRENT_PHASE="$phase"
+  refresh_status
 
   stamp="$(TS)"
   PROMPT_FILE="$ORCH/logs/$ms-$phase-r$round-$stamp-prompt.md"
@@ -610,12 +809,14 @@ run_model() {
     log "RUN $role $phase ($ms r$round, Versuch $attempt) -> $log_file"
     snapshot_phase_logs "$log_file"
     build_model_env "$role" "$PROMPT_FILE"
-    if command -v timeout >/dev/null 2>&1; then
-      if timeout "$PHASE_TIMEOUT" env -i "${MODEL_ENV[@]}" bash -c "$cmd" > "$log_file" 2>&1; then rc=0; else rc=$?; fi
-    else
-      if env -i "${MODEL_ENV[@]}" bash -c "$cmd" > "$log_file" 2>&1; then rc=0; else rc=$?; fi
+    run_model_attempt "$cmd" "$log_file"
+    rc="$ATTEMPT_RC"
+    # Vor dem Transportmuster: Ein Log mit „503“ nach einer Zeitüberschreitung ist kein Retry-Fall.
+    if [ -n "$ATTEMPT_HALT" ]; then
+      halt_attempt "$role" "$phase" "$ms" "$round" "$attempt" "$log_file" "$ATTEMPT_HALT"
     fi
 
+    require_snapshot
     if ! phase_logs_intact; then
       OWNERSHIP_BAD="orchestrator/logs/** (Hash-Manifest)"
       restore_worktree "$base"
@@ -665,7 +866,7 @@ commit_phase() {
   printf '%s\n' "$phase" > "$ORCH/state/$ms/current-phase" \
     || fatal "Phasenstatus kann nicht geschrieben werden: $ms/$phase"
   refresh_status
-  git add -A -- . ':(exclude)orchestrator/.lock' ':(exclude)orchestrator/.lock/**' \
+  git add -A -- . ':(exclude)orchestrator/.lock' ':(exclude)orchestrator/.lock/**' ':(exclude)orchestrator/STOP' \
     || fatal "git add für Phase $ms/$phase fehlgeschlagen."
   if git diff --cached --quiet; then
     :
@@ -744,10 +945,13 @@ qa_required() {
 }
 
 run_gates() {
-  local ms="$1" round="$2" marker="$3" rc
+  local ms="$1" round="$2" marker="$3" defer="${4:-0}" rc
   stop_check
   CURRENT_MS="$ms"; CURRENT_PHASE="gates"
-  if ROUND="$round" "$ORCH/verifier.sh" "$ms"; then rc=0; else rc=$?; fi
+  # STATUS.md und summary.json zeigen den laufenden Gate-Lauf; im Einsatz zeigten sie die vorige Phase.
+  refresh_status
+  # defer=1: Auf diesen Lauf folgt einer nach QA; Mutations-Gates stellen die Mutation dorthin zurück.
+  if GATES_DEFER_MUTATION="$defer" ROUND="$round" "$ORCH/verifier.sh" "$ms"; then rc=0; else rc=$?; fi
   mkdir -p "$ORCH/state/$ms"
   touch "$ORCH/state/$ms/$marker.done" || fatal "Gate-Marker kann nicht geschrieben werden: $marker"
   commit_phase "$ms" gates "orch($ms): gates r$round (rc=$rc)"
@@ -782,7 +986,7 @@ park() {
   } > "$ORCH/ESCALATION-$ms.md"
   cp "$ORCH/ESCALATION-$ms.md" "$ORCH/ESCALATION.md"
   refresh_status "$reason" 3 true
-  git add -A -- . ':(exclude)orchestrator/.lock' ':(exclude)orchestrator/.lock/**' \
+  git add -A -- . ':(exclude)orchestrator/.lock' ':(exclude)orchestrator/.lock/**' ':(exclude)orchestrator/STOP' \
     || fatal "git add beim Parken von $ms fehlgeschlagen."
   if git diff --cached --quiet; then
     :
@@ -894,9 +1098,14 @@ gate_rc_from_state() {
   esac
 }
 
+# Hat der letzte Gate-Lauf die Mutation zurückgestellt (MUT_ONLY_BEFORE_REVIEW)?
+mutation_deferred() {
+  jq -e '.mutation_deferred == true' "$ORCH/state/$1/gates.json" >/dev/null 2>&1
+}
+
 run_ms() {
   local ms="$1" round verdict_value gate_rc max_rounds arb_rc diff_rc
-  local infra_attempt gate_marker review_marker qa_marker postqa_marker pure_error
+  local infra_attempt gate_marker review_marker qa_marker postqa_marker pure_error defer full_marker
   RUN_MS_RC=0
   CURRENT_MS="$ms"
   mkdir -p "$ORCH/handoff/$ms" "$ORCH/state/$ms"
@@ -963,8 +1172,14 @@ run_ms() {
   while :; do
     ensure_project_assets "$ms"
     gate_marker="gates-r$round-infra$infra_attempt"
+    # MUT_ONLY_BEFORE_REVIEW: Folgt auf diesen Lauf einer nach QA, rechnet erst jener die Mutation.
+    defer=0
+    if [ "$MUT_ONLY_BEFORE_REVIEW" = 1 ] && [ "$QA_ENABLED" = 1 ] \
+        && { ! phase_done "$ms" 5b-qa || [ -f "$ORCH/state/$ms/qa-requested" ] || phase_done "$ms" "qa-r$round"; }; then
+      defer=1
+    fi
     if ! phase_done "$ms" "$gate_marker"; then
-      run_gates "$ms" "$round" "$gate_marker"
+      run_gates "$ms" "$round" "$gate_marker" "$defer"
       gate_rc="$LAST_GATE_RC"
     else
       gate_rc_from_state "$ms"
@@ -988,6 +1203,24 @@ run_ms() {
       postqa_marker="gates-r$round-infra$infra_attempt-postqa"
       if ! phase_done "$ms" "$postqa_marker"; then
         run_gates "$ms" "$round" "$postqa_marker"
+        gate_rc="$LAST_GATE_RC"
+      else
+        gate_rc_from_state "$ms"
+        gate_rc="$LAST_GATE_RC"
+      fi
+      pure_error=0
+      [ "$gate_rc" != 2 ] || pure_error=1
+      if [ "$HALT_REQUESTED" != 0 ]; then RUN_MS_RC=10; return 0; fi
+    fi
+
+    # Review und DONE sehen immer eine gerechnete Mutation zum aktuellen Stand. Ist ein zurückgestellter
+    # Lauf rein error, holt der Verifier sie selbst nach; dies fängt Wiederaufnahmen ab, etwa wenn QA
+    # zwischen zwei Läufen abgeschaltet wurde.
+    if mutation_deferred "$ms"; then
+      full_marker="gates-r$round-infra$infra_attempt-full"
+      log "Mutation im letzten Gate-Lauf von $ms zurückgestellt, kein Lauf nach QA: Gates ohne Zurückstellung vor dem Review"
+      if ! phase_done "$ms" "$full_marker"; then
+        run_gates "$ms" "$round" "$full_marker" 0
         gate_rc="$LAST_GATE_RC"
       else
         gate_rc_from_state "$ms"
@@ -1054,6 +1287,9 @@ run_ms() {
   else
     diff_rc=$?
     [ "$diff_rc" = 1 ] || fatal "PROGRESS-Prüfung für $ms fehlgeschlagen (rc=$diff_rc)."
+  fi
+  if mutation_deferred "$ms"; then
+    fatal "$ms kann nicht DONE werden: Der letzte Gate-Lauf hat die Mutation zurückgestellt."
   fi
   touch "$ORCH/state/$ms/8-done.done" || fatal "DONE-Marker kann nicht geschrieben werden: $ms"
   commit_phase "$ms" done "orch($ms): complete milestone"

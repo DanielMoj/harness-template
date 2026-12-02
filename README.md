@@ -23,7 +23,12 @@ to the human in an escalation file. A self-test suite with stub models
 exercises the orchestration logic without calling any model; the
 documentation below is in German. Version 1.1.0 adds a preset for R
 packages, an installer for existing repositories and a verified example
-configuration for three model providers.
+configuration for three model providers. Version 1.2.0 carries over what the
+first long run of the R preset taught: a hung or timed-out model phase now
+halts for the operator without rollback instead of being retried, an
+interrupt no longer leaves the run unprotected, and mutation testing can
+reuse unchanged results, keep a baseline per set of files, run only before
+review and stop hung workers; every change is covered by a self-test.
 
 ## Überblick für Außenstehende
 
@@ -65,10 +70,13 @@ fest.
 
 ---
 
-Stand **v1.1.1**: Umbau der Fassung 1.0.1 für R-Pakete, das Einsetzen in
-bestehende Repos und eine geprüfte Konfiguration für drei Modellanbieter,
-dazu die Rundenbindung der Verdicts (Abschnitt 11). Bauplan, zwei anfängliche adversarielle Prüfberichte, Rework
-und Nachprüfungen des Abnahmestands `v1.0` liegen unter `docs/template/`.
+Stand **v1.2.0**: Fassung 1.1.1 (R-Pakete, Einsetzen in bestehende Repos,
+drei Modellanbieter, Rundenbindung der Verdicts) mit den Lehren aus dem
+ersten langen Einsatz des Presets `r-paket`: Aufsicht der Modellphasen,
+Schutz bei Abbruch und Rollback, Status während der Phase und ein
+belastbarerer Mutationslauf (Abschnitt 11). Bauplan, zwei anfängliche
+adversarielle Prüfberichte, Rework und Nachprüfungen des Abnahmestands `v1.0`
+liegen unter `docs/template/`.
 
 Dieses Template orchestriert drei getrennte Rollen: Ein **Builder** baut,
 ein **Reviewer** prüft und entscheidet, und eine optionale **QA-/Red-Team-
@@ -133,7 +141,9 @@ Die tatsächlich erzwungene Zuordnung steht in
 | **Betreiber** | Intake und Freigaben, `orchestrator/config.env`, `orchestrator/secrets.env`, `toolchain.json`, Gate-Auswahl und `orchestrator/**` | – | Projektverfassung und Human-Eskalationen |
 
 Nach jedem Modellversuch prüft der Orchestrator getrackte und ungetrackte
-Änderungen, auch an ignorierten Pfaden. Frühere Dateien unter
+Änderungen, auch an ignorierten Pfaden; ausgenommen ist `orchestrator/STOP`,
+das der Betreiber jederzeit anlegen darf und das nie committet wird. Frühere
+Dateien unter
 `orchestrator/logs/**` werden zusätzlich per Hash-Manifest geschützt. Bei
 einer Territoriumsverletzung wird der Versuch zurückgerollt und genau einmal
 mit Hinweis wiederholt; die zweite Verletzung endet mit FATAL/Exit 2.
@@ -214,8 +224,9 @@ Betreiberentscheid. Aus dem Schiedsverfahren führen nur `HUMAN` oder ein
 erneuter Schiedsfall (`ESCALATE` oder erschöpftes Rundenbudget) im selben
 Meilenstein zum Park. Nicht eingezeichnet sind die Territoriumsprüfung
 nach jedem Modellaufruf (Verstoß: Rollback, eine Wiederholung, danach
-FATAL/Exit 2) sowie FATAL-Abbrüche, STOP und fehlende Pflicht-QA; auch diese
-Fälle landen beim Betreiber.
+FATAL/Exit 2) sowie FATAL-Abbrüche, HALT nach Leerlauf oder harter Grenze
+einer Modellphase, STOP und fehlende Pflicht-QA; auch diese Fälle landen beim
+Betreiber.
 
 - **PREFLIGHT** prüft Git-Identität, Manifest und Dependency-Zyklen,
   Vertragspfade, Toolchain-Versionen, reale CLI-Hilfen und konfigurierte
@@ -236,6 +247,12 @@ Fälle landen beim Betreiber.
   das Verdict oder stammt es aus einer früheren Runde, endet der Lauf mit
   FATAL; ein liegengebliebenes Verdict entscheidet nie über neuen Code
   (RUNBOOK, FATAL).
+- **Modellphasen** laufen unter Aufsicht: `PHASE_TIMEOUT` ist die harte
+  Grenze, `PHASE_IDLE_TIMEOUT` erkennt Leerlauf (weder Dateien im Arbeitsbaum
+  noch das Modell-Log ändern sich). Beides beendet den Versuch und hält mit
+  NEEDS_HUMAN, ohne Rollback und ohne Retry; nur echte Transportfehler werden
+  wiederholt (RUNBOOK, HALT). `STATUS.md` und `summary.json` zeigen die
+  laufende Phase schon ab ihrem Beginn.
 - **GATES** führt alle ausführbaren Dateien mit dem Muster
   `orchestrator/gates.d/NN-*.sh` aus und schreibt den Laufzeitpfad
   `orchestrator/state/<MS>/gates.json`. Ohne aktives Gate lautet das Ergebnis
@@ -244,6 +261,9 @@ Fälle landen beim Betreiber.
   Gate-Lauf, wenn `QA_ENABLED=1`. Danach werden die Gates erneut ausgeführt.
   Standardmäßig läuft QA einmal pro Meilenstein; eine Datei
   `orchestrator/state/<MS>/qa-requested` fordert einen weiteren QA-Lauf an.
+  Mit `MUT_ONLY_BEFORE_REVIEW=1` rechnet nur der Gate-Lauf nach QA die
+  Mutation; der Lauf davor prüft nur den unmutierten Vorlauf. Review und DONE
+  sehen immer einen Lauf mit gerechneter Mutation.
 - **Leiter**: Wenn `LADDER_ENABLED=1`, setzt der Orchestrator ab
   `REBUILD_ROUND` einmal die in `REBUILD_PATHS` genannten Builder-Pfade auf
   `plan/<MS>` zurück und ruft Prompt 62 auf. Bei `ESCALATE` oder verbrauchtem
@@ -262,9 +282,12 @@ Exit-Codes von `orchestrator/orchestrate.sh`:
 - **0**: Lauf regulär beendet oder die konfigurierte Autonomiegrenze wurde
   planmäßig erreicht.
 - **2**: FATAL, zum Beispiel PREFLIGHT-, Transport-, Rollen-, Commit- oder
-  Vertragsfehler.
+  Vertragsfehler, oder HALT einer Modellphase nach Leerlauf oder harter
+  Grenze (NEEDS_HUMAN, ohne Rollback).
 - **3**: Lauf beendet und mindestens ein Meilenstein ist geparkt; dazu zählt
   auch ein dauerhaft reiner Gate-Infrastrukturfehler.
+- **130** oder **143**: Abbruch durch INT oder TERM; ein laufender
+  Modellversuch endet mit, nichts wird zurückgerollt.
 
 ## 3. Welche Datei macht was
 
@@ -305,7 +328,8 @@ Exit-Codes von `orchestrator/orchestrate.sh`:
 | `orchestrator/gates.d/README.md` | kurze Aktivierungsanleitung für Gate-Beispiele |
 | `orchestrator/gates.d/_lib.sh` | gemeinsame Funktionen für konfigurierte Kommando-Gates |
 | `orchestrator/lib/toolchain.sh` | prüft und installiert die in `toolchain.json` deklarierten Laufzeiten und Manifeste |
-| `orchestrator/lib/r-deps.R`, `r-tests.R`, `r-check.sh`, `r-mutation.R` | Gate-Kommandos des Presets `r-paket`: Abhängigkeiten, ein testthat-Lauf über alle Rollen-Testordner, `R CMD build`/`check --as-cran` außerhalb des Repos, muttest-Adapter für `86-mutgate` |
+| `orchestrator/lib/r-deps.R`, `r-tests.R`, `r-check.sh`, `r-mutation.R` | Gate-Kommandos des Presets `r-paket`: Abhängigkeiten, ein testthat-Lauf über alle Rollen-Testordner, `R CMD build`/`check --as-cran` außerhalb des Repos, muttest-Adapter für `86-mutgate` (unmutierter Vorlauf, Zeitlimit je Mutant, Testauswahl) |
+| `orchestrator/lib/mut-watch.sh` | Wache des muttest-Adapters: beendet mirai-Worker, die ohne Kindprozess im Rahmencode hängen, und räumt nach dem Steuerprozess auf (`MUT_WATCH_SECONDS`) |
 | `orchestrator/policies/qa-gemini.toml` | Policy der Gemini CLI für die QA-Rolle: als einziges Shell-Kommando `Rscript` |
 | `orchestrator/status.sh` | schreibt `STATUS.md` und `orchestrator/state/summary.json` nach Statusvertrag v1 |
 | `orchestrator/notify.sh` | best-effort HTTP-POST für `FATAL`, `PARKED`, `ARBITER`, `NEEDS_HUMAN`, `DONE` und `STALE` |
@@ -324,10 +348,12 @@ Exit-Codes von `orchestrator/orchestrate.sh`:
 Modelltranskripte heißen
 `<MS>-<phase>-r<runde>-a<versuch>-<zeitstempel>.log`. Das einmal pro
 Phasenaufruf gerenderte Promptarchiv heißt
-`<MS>-<phase>-r<runde>-<zeitstempel>-prompt.md`; QA-Routenproben verwenden
-ein eigenes `qa-probe-<zeitstempel>-<versuch>.md`-Muster. Die Prompts 20,
-30, 40, 50, 60 und 62 lesen `orchestrator/LESSONS.md`, wenn die Datei
-vorhanden ist.
+`<MS>-<phase>-r<runde>-<zeitstempel>-prompt.md`; QA-Routenproben schreiben
+ihre Eingabe als `qa-probe-<zeitstempel>-<versuch>-prompt.md` und ihre
+Ausgabe als `qa-probe-<zeitstempel>-<versuch>.log`, beide git-ignoriert. Die
+Prompts 20, 30, 40, 50, 60 und 62 lesen `orchestrator/LESSONS.md`, wenn die
+Datei vorhanden ist; 50 und 60 nennen bei rotem mutgate den Berichtspfad aus
+`MUT_REPORT` (Platzhalter `{{MUT_REPORT}}`).
 
 ### `projektierung/`
 
@@ -618,8 +644,15 @@ Meilenstein.
   der Rework-Schleife geparkt.
 - Verhandlung/Leiter: `MAX_ROUNDS_PLAN`, `MAX_ROUNDS_REWORK`,
   `REBUILD_ROUND`, `ARBITER_EXTRA_ROUNDS`, `LADDER_ENABLED`.
-- Transport/Gates: `PHASE_TIMEOUT`, `RETRY_MAX`, `RETRY_SLEEP`,
-  `GATE_ERROR_RETRIES`, `MAX_MS_PER_RUN`.
+- Transport/Gates: `PHASE_TIMEOUT` (harte Grenze je Modellversuch),
+  `PHASE_IDLE_TIMEOUT` (Leerlauf, Vorgabe 2700 s, 0 = aus), `RETRY_MAX`,
+  `RETRY_SLEEP`, `GATE_ERROR_RETRIES`, `MAX_MS_PER_RUN`.
+- Mutation: `MUT_SCOPE_REGEX`, `MUT_REPORT`, `MUT_CMD`, `MUT_SCORE_MIN`,
+  `MUT_SCORE_FLOOR`, `MUT_RATCHET_TOL`; seit 1.2.0, jeweils leer = Verhalten
+  wie bis 1.1.1: `MUT_FLAKE_MARGIN`, `MUT_REUSE_PATHS`, `MUT_BASELINE_SCOPE`,
+  `MUT_ONLY_BEFORE_REVIEW`; für den R-Adapter `MUT_TEST_EXCLUDE`,
+  `MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR`, `MUT_STAGE_EXTRA_PATHS` und
+  die Wache `MUT_WATCH_SECONDS`, `MUT_WATCH_CPU`, `MUT_WATCH_MAXKILL`.
 - Zusatzterritorien: `BUILDER_EXTRA_PATHS_REGEX`,
   `REVIEWER_EXTRA_PATHS_REGEX`, `QA_EXTRA_PATHS_REGEX`; der Rebuild-Umfang
   steht in `REBUILD_PATHS`.
@@ -691,8 +724,15 @@ Besondere Logik besitzen:
 - `orchestrator/gates.d/86-mutgate.sh.example`: berechnet einen
   Mutation-Score aus einem Report im Stryker-Schema, nutzt
   Floor/Ratchet/Baseline und meldet einen fehlenden Report nach
-  Werkzeugabbruch als `error`. Für R liefert `orchestrator/lib/r-mutation.R`
-  den Bericht des CRAN-Pakets muttest unverändert in diesem Schema.
+  Werkzeugabbruch als `error`. Ein roter unmutierter Vorlauf (Exit 3 mit
+  `unmutated.json` neben dem Bericht) ist `fail` mit den Testnamen und ohne
+  Flake-Rerun. Schalter, jeweils leer wie bis 1.1.1: `MUT_FLAKE_MARGIN`
+  (Rerun nur nahe der Schwelle), `MUT_REUSE_PATHS` (Übernahme der Zählung des
+  letzten bestandenen Laufs bei gleichen Eingaben), `MUT_BASELINE_SCOPE=files`
+  (Baseline je Menge der mutierten Dateien) und `MUT_ONLY_BEFORE_REVIEW`
+  (Mutation erst im Gate-Lauf nach QA). Für R liefert
+  `orchestrator/lib/r-mutation.R` den Bericht des CRAN-Pakets muttest in
+  diesem Schema.
 
 Für R-Pakete liefert das Template die Kommandos selbst:
 `orchestrator/lib/r-deps.R` (`DEPS_CMD`), `orchestrator/lib/r-tests.R`
@@ -771,7 +811,13 @@ belegen.
 
 - `STATUS.md` und `orchestrator/state/summary.json` zeigen denselben aus dem
   Zustand gerenderten Fortschritt; `summary.json` trägt `"contract": 1` und
-  `ts` als Heartbeat.
+  `ts` als Heartbeat. Beide werden zu Beginn jeder Modellphase und jedes
+  Gate-Laufs und nach jeder Phase geschrieben. Nach „Lauf beendet“ steht der
+  nächste Meilenstein als offen, nicht als in Arbeit.
+- Hängt eine Modellphase (`PHASE_IDLE_TIMEOUT`) oder erreicht sie
+  `PHASE_TIMEOUT`, hält der Orchestrator mit `HALT:` im Log, NEEDS_HUMAN im
+  Status und einer Benachrichtigung; der Arbeitsbaum bleibt zur Sichtung
+  stehen (RUNBOOK, HALT).
 - `orchestrator/logs/orchestrate.log` ist die Metaspur. Modelltranskripte und
   Promptarchive folgen den in Abschnitt 3 genannten unterschiedlichen
   Namensmustern.
@@ -785,7 +831,7 @@ belegen.
 - Ein abgewiesener Doppelstart verändert weder Heartbeat noch
   Benachrichtigungen des laufenden Orchestrators.
 - Wiederaufnahme erfolgt durch erneuten Start; vorhandene Phasenmarker werden
-  berücksichtigt. STOP und PARKED müssen wie in `RUNBOOK.md` beschrieben
+  berücksichtigt. STOP, PARKED und HALT müssen wie in `RUNBOOK.md` beschrieben
   gezielt aufgelöst werden.
 - Bei `PUSH_REMOTE=1` und vorhandenem Remote `origin` versucht der
   Orchestrator nach jedem DONE ein `git push --follow-tags`; ein Fehlschlag
@@ -802,21 +848,22 @@ unter `/tmp` und fährt die echte Orchestrator-/Gate-/Statuslogik mit
 | T-1 | Bootstrap zweimal, Statusvertrag, externe MCP-Umgebung, bekannte Secret-Migration; der öffentliche Tunnel bleibt dabei deaktiviert |
 | T-2 | zwei Meilensteine, rote Gates, Rework, Transport- und Territoriums-Retry, Commits und Tags |
 | T-3 | Rebuild ab Runde 4, Arbiter `HUMAN` mit derselben Effort-Stufe wie der Reviewer, PARKED mit Fortsetzungshinweis `git rm` und Exit 3 |
-| T-4 | Notify, Watchdog, Doppelstart, fremdbefüllter Lock und Statuspräzedenz |
+| T-4 | Notify, Watchdog, Doppelstart, fremdbefüllter Lock, Statuspräzedenz und Status nach Laufende |
 | MCP-Allowlist | aktuell 72 positive, negative, Struktur-, grep- und Symlink-Fälle |
 | T-5B / T-5 | sechs ausgeführte Verhaltensnachweise und Vollinventar gegen `docs/template/T5-SOLL.md` |
-| T-6 | aktive QA, QA-Park, protokollierte strikte QA-Routenprobe (FATAL bei stiller Modus-Rückstufung), acht Fortschritte mit Autonomiestufe 0 und ziffernlose IDs |
-| T-7 | Territorien, Logschutz, Rollen-Umgebung, Flag-/Guard-Prüfung mit allen Mustern der Verbotslisten (Negativfälle) und `auto_edit`/`auto-edit` samt Routenprobe (Positivfälle), veraltetes und fehlendes Verdict als FATAL samt Wiederanlauf, Vertrags- und Manifestfehler |
-| T-8 | Gate-error/fail, Mutation-Ratchet, Trace, Golden-ADR und Territory-Marker |
+| T-6 | aktive QA, QA-Park, protokollierte strikte QA-Routenprobe (FATAL bei stiller Modus-Rückstufung, ignorierte Eingabe, Neustart ohne unsauberen Baum), acht Fortschritte mit Autonomiestufe 0 und ziffernlose IDs |
+| T-7 | Territorien, Logschutz, Rollen-Umgebung, Signal ohne Rollback und verlorene Sicherung als FATAL, versionierte Datei nach Rollback erhalten, STOP während einer Phase (keine Verletzung, nie committet), Flag-/Guard-Prüfung mit allen Mustern der Verbotslisten (Negativfälle) und `auto_edit`/`auto-edit` samt Routenprobe (Positivfälle), veraltetes und fehlendes Verdict als FATAL samt Wiederanlauf, Vertrags- und Manifestfehler |
+| T-8 | Gate-error/fail, Mutation-Ratchet, roter Vorlauf, Flake-Grenze, Übernahme, Baseline je Umfang, Zurückstellung samt Nachholen im Verifier, Wache für hängende Worker mit Attrappen-Prozessen, Trace, Golden-ADR und Territory-Marker |
 | T-9 | `tools/install-into.sh`: Projektdateien unberührt, Zusammenführen von `.gitignore`, `.gitattributes` und `.Rbuildignore`, `reference/quellen/` ignoriert, Katalog, docs/pkgdown-Konfliktbericht, Probelauf, Wiederholung, Modi 100755 bei `core.filemode=false` und im frischen Klon |
-| T-10 | Preset `r-paket`: Einsetzen per Installer, die markierten Preset-Blöcke unverändert, M0 mit Attrappen bis DONE, deps/lint/tests/trace/territory/mutgate/golden-adr grün, `R/` unverändert, danach echter muttest-Lauf gegen `86-mutgate`; ohne R „übersprungen: R fehlt“, nie PASS |
+| T-10 | Preset `r-paket`: Einsetzen per Installer, die markierten Preset-Blöcke unverändert, M0 mit Attrappen bis DONE, deps/lint/tests/trace/territory/mutgate/golden-adr grün, `R/` unverändert, Test-Gate über zehn Fehlschläge hinaus, danach echter muttest-Lauf gegen `86-mutgate` mit Flake-Grenze, Wache und Übernahme, dazu der Adapter an einem eigenen Paket (Testauswahl, Zusatzpfade, Zeitlimit, roter und reiner Vorlauf, `timeout = Inf`, schmale Ergebnisspalten); ohne R „übersprungen: R fehlt“, nie PASS |
+| T-11 | Status zu Beginn von Modellphase und Gate-Lauf und nach Laufende; Leerlauf und harte Grenze (auch ohne `timeout`-Programm) als HALT ohne Rollback und ohne Retry, auch mit Transportmuster im Log; aktive Rolle läuft weiter; `MUT_ONLY_BEFORE_REVIEW` aus, an, ohne QA und mit rein error endendem Lauf vor QA |
 
 Der Suite-Lauf hängt Auditzeilen an den ignorierten Laufzeitpfad
 `orchestrator/mcp/calls.log` an. Das ist erwarteter Testzustand, kein
 versioniertes Artefakt.
 
-Voraussetzungen sind bash, git, jq, tmux, curl, `timeout` und python3 mit
-venv. T-1 legt dabei eine temporäre Umgebung an und installiert
+Voraussetzungen sind bash, git, jq, tmux, curl, `timeout`, `setsid`, `pgrep`
+und python3 mit venv. T-1 legt dabei eine temporäre Umgebung an und installiert
 `mcp==1.28.1` aus PyPI; mit `HARNESS_MCP_PYTHON` lässt sich stattdessen ein
 vorhandenes Python mit diesem Paket verwenden. T-10 braucht R mit `testthat`
 und `pkgload`, für den Mutationsteil `muttest`; fehlt R, endet T-10 mit
@@ -892,6 +939,29 @@ versionierte Phasen- und Parkmarker nennen `git rm` und einen Commit. Prompts
 30 und 50, `SCHEMA.md` und `contracts/PROTOCOLS.md` verlangen
 `"round": <laufende Runde>`. Belege in `PROGRESS.md`.
 
+`v1.2.0` (2. Dezember 2026) übernimmt, was der erste lange Einsatz des
+Presets `r-paket` über zehn Meilensteine am Harness gezeigt hat. Orchestrator:
+Ein Signal beendet den Lauf ohne Rollback, und vor jedem Manifestvergleich und
+Rollback prüft er die Sicherung der Phase; fehlt sie, endet er mit FATAL,
+statt ignorierte Betreiberdateien zu löschen. Der Rollback löscht keine
+versionierte Datei mehr, die `git reset --hard` gerade wiederhergestellt hat.
+Modellphasen laufen unter Aufsicht: Leerlauf (`PHASE_IDLE_TIMEOUT`, Vorgabe
+2700 s) oder die harte Grenze `PHASE_TIMEOUT` beenden den Versuch und halten
+mit NEEDS_HUMAN, ohne Rollback und ohne Retry; rc 124 und 137 gelten nicht
+mehr als Transportfehler. `orchestrator/STOP` ist keine
+Territoriumsverletzung mehr und wird nie committet. Status zu Beginn jeder
+Phase, nach Laufende kein Meilenstein in Arbeit, die Eingabe der
+QA-Routenprobe ist git-ignoriert. Mutation: Ein roter unmutierter Vorlauf ist
+`fail`; der R-Adapter rechnet ohne die Grenze von muttest ab dem Einreihen,
+mit Zeitlimit je Mutant, Testauswahl, Zusatzpfaden, schmalen Ergebnisspalten
+und einer Wache für hängende Worker; im Gate kommen Flake-Grenze, Übernahme
+bei unveränderten Eingaben, Baseline je Dateimenge und Mutation nur vor dem
+Review hinzu, alle als Schalter mit Vorgabe wie bis 1.1.1. Die Prompts 50 und
+60 behandeln überlebende Mutanten; das Test-Gate bricht nicht mehr nach zehn
+Fehlschlägen ab. Selbsttests: T-4 und T-6 bis T-10 erweitert, T-11 neu. Keine
+bestehende Prüfung und keine Schwelle wurde abgeschwächt; Belege in
+`PROGRESS.md`.
+
 ## 12. FAQ
 
 **Andere Modelle einsetzen?** Ändere das jeweilige Rollenkommando in
@@ -949,7 +1019,7 @@ nicht geprüft.
 | Modelle dürfen Gates nur lesen | Externe Verifikation statt bloßer Selbstkritik; Forschung zeigt klare Grenzen rein intrinsischer [Selbstkorrektur](https://deepmind.google/research/publications/48252/). Die Trennung begrenzt außerdem das in einem [Coding-Audit zu Reward Hacking](https://alignment.anthropic.com/2026/coding-audit-realism/) untersuchte Manipulieren von Tests. | Nur der Betreiber definiert die Wahrheitsprüfung; ein Modell kann ein rotes Gate nicht durch Umschreiben von `gates.json` oder der Gate-Auswahl grün machen | **Hart für Schreibrechte:** Modellrollen dürfen Orchestrator-Zustand und aktive Gates nicht schreiben; `orchestrator/verifier.sh` erzeugt die Fakten. Deterministisch ist die Kontrolllogik, nicht zwingend jeder konfigurierte Gate-Befehl oder externe Dienst. |
 | Abnahmetests entstehen vor der Implementierung | Test-first/TDD und ausführbare Spezifikation; empirische Einordnung etwa in der [Test-first-Studie](https://doi.org/10.1109/TSE.2005.37) | Fixiert den Vertrag, bevor der Builder ihn erfüllen kann, und verhindert nachträglich maßgeschneiderte Abnahmetests | **Hart für Reihenfolge und Eigentum:** Der Reviewer schreibt die Acceptance-Verträge vor BUILD, ein roter Ausgang ist erlaubt und erwartet. Die ACCEPTANCE-Phase allein beweist jedoch nicht, dass jeder neue Test tatsächlich rot ausgeführt wurde; dieser Beleg muss aus den konfigurierten Gates kommen. |
 | `error` ist nicht `fail` | SRE-Trennung zwischen Infrastrukturstörung und fachlichem Fehler | Transport- oder Umgebungsfehler verbrauchen keine fachlichen Rework-Runden | **Hart:** Ein reiner Gate-`error` wird standardmäßig nach dem ersten Versuch zweimal wiederholt und anschließend als Infrastrukturfall geparkt; ein gemischtes Ergebnis mit `fail` bleibt ein fachlicher Fehlschlag. |
-| Mutation-Ratchet | Mutation Testing seit [DeMillo, Lipton und Sayward](https://doi.org/10.1109/C-M.1978.218136) plus Ratchet-Prinzip; relevant ist auch der Befund, dass Benchmark-Tests [inkorrekte SWE-bench-Patches akzeptieren können](https://software-lab.org/publications/icse2026_SWE-bench-correctness.pdf) | Prüft, ob Tests Fehler wirklich entdecken, und verhindert ein stilles Absinken des erreichten Mutation Scores | **Konfigurationsabhängig:** `orchestrator/gates.d/86-mutgate.sh.example` liest einen Stryker-Bericht, erzwingt Floor und bisherigen Bestwert und kennt genehmigte äquivalente Mutanten. Ohne aktiviertes Gate und erzeugten Bericht gibt es keine Mutation-Prüfung. |
+| Mutation-Ratchet | Mutation Testing seit [DeMillo, Lipton und Sayward](https://doi.org/10.1109/C-M.1978.218136) plus Ratchet-Prinzip; relevant ist auch der Befund, dass Benchmark-Tests [inkorrekte SWE-bench-Patches akzeptieren können](https://software-lab.org/publications/icse2026_SWE-bench-correctness.pdf) | Prüft, ob Tests Fehler wirklich entdecken, und verhindert ein stilles Absinken des erreichten Mutation Scores | **Konfigurationsabhängig:** `orchestrator/gates.d/86-mutgate.sh.example` liest einen Stryker-Bericht, erzwingt Floor und bisherigen Bestwert und kennt genehmigte äquivalente Mutanten; ein roter unmutierter Vorlauf ist `fail`. Übernahme bei unveränderten Eingaben, Baseline je Dateimenge und Mutation nur vor dem Review sind Schalter. Ohne aktiviertes Gate und erzeugten Bericht gibt es keine Mutation-Prüfung. |
 | Differential-, Property-, metamorphe und Invariantentests | [Differential Testing](https://www.cs.swarthmore.edu/~bylvisa1/cs97/f13/Papers/DifferentialTestingForSoftware.pdf), [Metamorphic Testing](https://arxiv.org/abs/2002.12543) und Property-Based Testing wie [QuickCheck](https://doi.org/10.1145/357766.351266) | Prüft gegen ein ausführbares Original oder gegen allgemeine Relationen, wenn kein einzelner Sollwert als Orakel existiert | **Vertrag/Prompt:** Die Rollenregeln verlangen geeignete Orakel, feste Seeds und Erhaltungsaussagen. Das Template liefert dafür keine universelle Testmaschine; Fixtures, Toleranzen, Relationen und Referenzaufrufe müssen im projektierten Repo real implementiert werden. |
 | Anker, Quellenzitat und Golden-ADR | Datenprovenienz und kontrollierte Golden-Master-Änderungen | Verhindert empirische Konstanten aus Modellgedächtnis und macht Änderungen an erwarteten Ergebnissen begründungspflichtig | **Hart als Rollenvertrag, Gate konfigurationsabhängig:** Empirische Werte gehören nach `reference/anchors/*.json` und brauchen Quelle, Beleg-Zitat, Einheit und Toleranz. `orchestrator/gates.d/87-golden-adr.sh.example` erzwingt bei Golden-Änderungen ein ADR nur, wenn das Gate aktiviert ist. |
 | Traceability-Check | Requirements Traceability aus qualitäts- und sicherheitskritischer Entwicklung | Verbindet Spezifikationskriterien mit ausführbaren Abnahmen und erschwert erfundene oder ungedeckte Anforderungen | **Konfigurationsabhängig und bewusst leichtgewichtig:** `orchestrator/gates.d/70-trace.sh.example` prüft Manifest, Kriterien, exakte Zitate/Quelldateien und deren Vorkommen in Acceptance-Dateien. Es beweist keine vollständige Gate-zu-Kriterium-Matrix und verlangt nicht in jeder einzelnen Testdatei eine Kriterien-ID. |
@@ -972,8 +1042,8 @@ nicht geprüft.
 
 | Feature | Praxis- oder Forschungslinie | Wofür es gut ist | Tatsächliche Umsetzung und Grenze |
 |---|---|---|---|
-| Retry mit Backoff nach Fehlerklasse | Resilienzpraxis verteilter Systeme | Fängt erkannte Rate-Limits, Netzwerk-Timeout-Muster und vorübergehende Transportfehler ab, ohne eine fachliche Rework-Runde zu zählen | **Hart für erkannte Muster:** Retries und Backoff sind begrenzt. Die Erkennung ist regex-basiert, hat keinen Jitter und kann unbekannte Providertexte oder ein bloß anders formuliertes `HTTP 429` übersehen. Ein durch `PHASE_TIMEOUT` ausgelöster Exit 124 wird nur dann wiederholt, wenn der Logtext zusätzlich einem Transportmuster entspricht. |
-| Atomarer Lock, verwaiste Locks, Heartbeat, Watchdog, STOP, Timeouts und Wiederaufnahme | SRE- und Distributed-Systems-Praxis | Verhindert Doppelstarts, unterscheidet abgestürzte von aktiven Läufen und setzt harte Grenzen gegen Endlosschleifen | **Hart mit Betriebsgrenzen:** Lock, PID-Prüfung, Marker und Rundenbudgets sind implementiert; der Watchdog muss extern geplant werden. Der Heartbeat wird an Phasengrenzen aktualisiert, daher kann eine lange Modellphase vorübergehend alt aussehen. STOP beendet als FATAL; fehlt das Systemprogramm `timeout`, läuft der Fallback ohne erzwungenes Modell-Timeout. |
+| Retry mit Backoff nach Fehlerklasse | Resilienzpraxis verteilter Systeme | Fängt erkannte Rate-Limits, Netzwerk-Timeout-Muster und vorübergehende Transportfehler ab, ohne eine fachliche Rework-Runde zu zählen | **Hart für erkannte Muster:** Retries und Backoff sind begrenzt. Die Erkennung ist regex-basiert, hat keinen Jitter und kann unbekannte Providertexte oder ein bloß anders formuliertes `HTTP 429` übersehen. Harte Grenze (`PHASE_TIMEOUT`) und Leerlauf (`PHASE_IDLE_TIMEOUT`) zählen nie als Transportfehler; sie halten mit NEEDS_HUMAN, auch wenn das Log ein Transportmuster trägt. |
+| Atomarer Lock, verwaiste Locks, Heartbeat, Watchdog, STOP, Timeouts und Wiederaufnahme | SRE- und Distributed-Systems-Praxis | Verhindert Doppelstarts, unterscheidet abgestürzte von aktiven Läufen und setzt harte Grenzen gegen Endlosschleifen | **Hart mit Betriebsgrenzen:** Lock, PID-Prüfung, Marker und Rundenbudgets sind implementiert; der Watchdog muss extern geplant werden. Der Heartbeat wird zu Beginn und am Ende jeder Phase aktualisiert, daher kann eine lange Modellphase vorübergehend alt aussehen. Leerlauf und harte Grenze halten ohne Rollback; fehlt das Systemprogramm `timeout`, setzt die Aufsicht `PHASE_TIMEOUT` selbst durch, beendet dann aber nur den Hauptprozess des Versuchs. STOP hält als FATAL vor der nächsten Phase, ein Signal sofort und ohne Rollback. |
 | Leiter Rework → Rebuild → Arbiter → Park | Begrenzte Eskalationspolitik gegen lokale Reparaturschleifen | Wechselt nach wiederholtem Scheitern vom Patchen zum Neuaufbau, terminiert Streit und lässt unabhängige Meilensteine weiterlaufen | **Hart, sofern die Stufen aktiviert sind:** Rebuild beginnt ab der konfigurierten Runde und setzt nur `REBUILD_PATHS`, nicht automatisch das gesamte Builder-Territorium, auf den Planstand zurück. Geparkte Abhängigkeiten blockieren weiterhin ihre Nachfolger. |
 | SHA-, Werkzeug-, Konfigurations-, Log- und Tag-Provenienz | Reproduzierbarkeitskultur und Provenienzmodelle wie [SLSA](https://slsa.dev/spec/v1.2/provenance) | Macht sichtbar, welcher Stand mit welchen Werkzeugen geprüft und abgeschlossen wurde | **Hart, aber nicht vollständig:** `gates.json` enthält Basis-/aktuellen SHA und Werkzeugversionen; Logs, Phasencommits und Tags dokumentieren den Lauf. Die `CONFIG`-Zeile enthält ausgewählte Ablaufwerte, nicht jede Konfiguration, jeden Dokument-Hash oder eine hermetische Attestation. |
 | Least Privilege gegenüber den Modellrollen | Separation of Duties und Least Privilege, etwa die Kontrollen AC-5/AC-6 in [NIST SP 800-53](https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final) | Begrenzt Schäden durch Prompt Injection, Fehlbedienung oder absichtliches Umgehen der Abnahme | **Hart innerhalb der Harness-Kontrollen:** Git-Diff-Territorien einschließlich ignorierter Pfade, Log-Hash-Schutz, minimierte Rollen-Umgebungen, bekannte Secret-Migration und verbotene Bypass-Flags sind implementiert. Das ist keine OS-Benutzer- oder vollständige Leseisolation; Rollen teilen Repo und `HOME`, externe CLI-Sandboxes müssen separat wirksam sein, und Betreiber können die CLI-Rollenwächter bewusst abschalten. |
@@ -1018,7 +1088,8 @@ tragen den Autor `Codex <codex@local>`; der übrige (`3d95ed7`) legt den
 Bericht der unabhängigen Wiederabnahme ab. Die Veröffentlichungsfassung
 1.0.1 hat Claude Code vorbereitet; die Commits dazu nennen das im Vermerk
 `Co-Authored-By`. Den Umbau zu 1.1.0 hat Claude Code mit Claude Opus 5.5 nach
-dem Umbau-Auftrag des Betreibers ausgeführt, ebenso die Korrektur 1.1.1;
+dem Umbau-Auftrag des Betreibers ausgeführt, ebenso die Korrektur 1.1.1 und
+die Fassung 1.2.0 (Bestandsaufnahme, Umsetzung nach Freigabe des Betreibers);
 auch diese Commits tragen den Vermerk.
 
 Eigenanteil von Daniel Andreas Moj: Architektur, Rollen-, Rechte- und
@@ -1030,8 +1101,8 @@ Bauplan, Rework-Auftrag und Betreiberentscheide E1–E9 unter
 
 Bitte über die Angaben in [`CITATION.cff`](CITATION.cff) zitieren; GitHub
 zeigt sie unter „Cite this repository“ an. Die Fassung 1.0.1 ist bei Zenodo
-archiviert; eine eigene DOI für 1.1.0 und 1.1.1 vergibt Zenodo erst mit deren
-Archivierung, bis dahin führt die Konzept-DOI zur neuesten archivierten
+archiviert; eine eigene DOI für 1.1.0, 1.1.1 und 1.2.0 vergibt Zenodo erst mit
+deren Archivierung, bis dahin führt die Konzept-DOI zur neuesten archivierten
 Fassung:
 
 - Version 1.0.1: [10.5281/zenodo.23352918](https://doi.org/10.5281/zenodo.23352918)
@@ -1040,7 +1111,7 @@ Fassung:
 
 Moj, Daniel Andreas (2026): harness-template: Vorlage für eine
 Multi-Agenten-Entwicklungsumgebung mit ausführbaren Abnahmeprüfungen.
-Software, Version 1.1.1. Zenodo. https://doi.org/10.5281/zenodo.23352917.
+Software, Version 1.2.0. Zenodo. https://doi.org/10.5281/zenodo.23352917.
 
 ## 17. Lizenz
 

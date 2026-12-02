@@ -52,8 +52,19 @@ prepare_orchestrator_case T2 "$REPO"
   [ "$foreign_lock_rc" = 2 ]
   grep -F 'verwaister Lock enthält Fremdinhalt' "$CASE_ROOT/foreign-lock.log" >/dev/null
   grep -F 'Aufräumen: PID prüfen' "$CASE_ROOT/foreign-lock.log" >/dev/null
+  # Befund aus dem Einsatz: Nach „Lauf beendet“ (Phase done ohne Meilenstein) stand der nächste
+  # Meilenstein als in Arbeit. Er ist offen.
   mkdir -p orchestrator/state/M0 orchestrator/state/M1
-  touch orchestrator/state/M0/8-done.done orchestrator/state/M1/8-done.done
+  touch orchestrator/state/M0/8-done.done
+  bash orchestrator/status.sh '' 'done' >/dev/null
+  grep -F '| M1 |' STATUS.md | grep -F '| ⬜ | offen |' >/dev/null
+  ! grep -F '🔨' STATUS.md
+  test "$(sed -n 's/^`\([^`]*\)`.*/\1/p' STATUS.md)" = '▓░'
+  jq -e '.phase=="done" and .milestone.id=="M1"' orchestrator/state/summary.json >/dev/null
+  # Ein ausdrücklich genannter Meilenstein bleibt in Arbeit.
+  bash orchestrator/status.sh M1 40-build >/dev/null
+  grep -F '| M1 |' STATUS.md | grep -F '| 🔨 | Phase 40-build' >/dev/null
+  touch orchestrator/state/M1/8-done.done
   bash orchestrator/status.sh '' parked >/dev/null
   jq -e '.milestone.id=="" and .phase=="parked" and .needs_human==true' \
     orchestrator/state/summary.json >/dev/null
@@ -64,4 +75,4 @@ for event in done parked stale; do
 done
 printf 'notify-capture: %s\n' "$(sort -u "$NOTIFY_LOG" | paste -sd, -)"
 record_behavior lock-orphan
-echo 'T-4 PASS: notify=DONE,PARKED watchdog=STALE double-start=isolated foreign-lock=FATAL status-precedence=parked watchdog-exit=1'
+echo 'T-4 PASS: notify=DONE,PARKED watchdog=STALE double-start=isolated foreign-lock=FATAL status-precedence=parked status-after-run=next-open watchdog-exit=1'

@@ -31,6 +31,7 @@ test-results/
 # Vollständige lokale Transkripte; Gates/Zusammenfassungen bleiben versionierbar.
 orchestrator/logs/*.log
 orchestrator/logs/*-prompt.md
+orchestrator/logs/qa-probe-*.md
 orchestrator/mcp/*.log
 orchestrator/mcp/connector.url
 

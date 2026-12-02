@@ -76,6 +76,22 @@ PROBE_LOG="$(find "$PROBE_REPO/orchestrator/logs" -maxdepth 1 -name 'qa-probe-*-
 grep -F 'Approval mode overridden to "default" because the current folder is not trusted.' \
   "$PROBE_LOG" >/dev/null
 test ! -e "$PROBE_REPO/orchestrator/state/setup/1-acceptance.done"
+# Befund aus dem Einsatz: Die Eingabe der Probe machte den Arbeitsbaum unsauber. Sie ist jetzt ein
+# ignoriertes *-prompt.md; ein zweiter Start scheitert wieder an der Probe, nicht am Arbeitsbaum.
+PROBE_INPUT="$(find "$PROBE_REPO/orchestrator/logs" -maxdepth 1 -name 'qa-probe-*-1-prompt.md' -print -quit)"
+test -n "$PROBE_INPUT"
+git -C "$PROBE_REPO" check-ignore -q "${PROBE_INPUT#"$PROBE_REPO/"}"
+set +e
+(
+  cd "$PROBE_REPO"
+  PATH="$PROBE_REPO/tests/template/fixtures/fake-bin:$PATH" \
+    FAKE_NOTIFY_LOG="$CASE_ROOT/probe-notify.log" bash orchestrator/orchestrate.sh
+) > "$CASE_ROOT/probe-untrusted-again.log" 2>&1
+probe_again_rc=$?
+set -e
+[ "$probe_again_rc" = 2 ]
+grep -F 'QA-Routenprobe strict fehlgeschlagen' "$CASE_ROOT/probe-untrusted-again.log" >/dev/null
+! grep -F 'Arbeitsbaum vor Lauf nicht sauber' "$CASE_ROOT/probe-untrusted-again.log" >/dev/null
 
 LEVEL0_REPO="$CASE_ROOT/level0/repo"
 mkdir -p "$(dirname "$LEVEL0_REPO")"
@@ -110,4 +126,4 @@ printf 'T-6 evidence: '
 grep -m1 -F 'QA-Route inaktiv' "$CASE_ROOT/park.log"
 printf 'T-6 phases: %s\n' "$(paste -sd, "$PHASES_FILE")"
 printf 'T-6 evidence probe: %s\n' "$(grep -m1 -F 'Approval mode overridden' "$PROBE_LOG")"
-echo 'T-6 PASS: qa=active qa-park=pre-round qa-probe=logged,strict-FATAL autonomy0=8-distinct-phases digit-free-ids=2'
+echo 'T-6 PASS: qa=active qa-park=pre-round qa-probe=logged,strict-FATAL,input-ignored,restart-clean autonomy0=8-distinct-phases digit-free-ids=2'
