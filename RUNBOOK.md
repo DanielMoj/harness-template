@@ -272,6 +272,15 @@ Rollback, Abschnitt Abbruch durch Signal).
   (`MUT_WATCH_SECONDS`). Eine Maßnahme nennt Worker, Zustand, Arbeitsordner
   und Mutation; der Mutant zählt als RuntimeError nicht im Score, der
   Kurzbefund nennt die Zahl beendeter Worker.
+- `r-mutation: Testlauf je Mutant endet nach der ersten Testdatei mit
+  Fehlschlag (MUT_FAIL_FAST=1)` im Gate-Log ist die Vorgabe seit 1.2.1.
+  Gegenüber einem Bericht mit `MUT_FAIL_FAST=0` kann ein Mutant als `Killed`
+  statt `Timeout` erscheinen; beides zählt als entdeckt, der Score bleibt
+  gleich. Selten steht ein Mutant als `Killed` statt `RuntimeError`, wenn erst
+  eine ausgelassene Testdatei den Testprozess zum Absturz gebracht hätte;
+  dann zählt er mit und hebt den Score. Für einen Vergleich `MUT_FAIL_FAST=0`
+  setzen. Wie jede `MUT_*`-Einstellung gehört der Schalter zum
+  Übernahme-Schlüssel; nach einer Änderung rechnet der nächste Lauf neu.
 
 ## Tunnel neu starten
 

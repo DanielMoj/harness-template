@@ -82,8 +82,8 @@ Weitere Optionen, nicht im Block, weil sie vom Projekt abhängen:
   den unmutierten Vorlauf, die Mutation rechnet der Lauf nach QA. Preis: QA
   sieht keine überlebenden Mutanten des aktuellen Stands; den roten Vorlauf
   sieht sie weiter.
-- `MUT_TEST_EXCLUDE`, `MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR` und
-  `MUT_STAGE_EXTRA_PATHS` (Abschnitt Mutationstests).
+- `MUT_TEST_EXCLUDE`, `MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR`,
+  `MUT_STAGE_EXTRA_PATHS` und `MUT_FAIL_FAST` (Abschnitt Mutationstests).
 
 ## Toolchain
 
@@ -194,6 +194,18 @@ Werte. Er
   entdeckt. Die eigene Grenze von muttest (600 s ab dem Einreihen, nicht ab
   dem Start) ist aus; sie hätte in jedem Lauf über zehn Minuten späte
   Mutanten als `RuntimeError` aus dem Score genommen,
+- lässt alle weiteren Testdateien eines Mutanten aus, sobald testthat einen
+  Test mit Fehlschlag verbucht hat (`MUT_FAIL_FAST`, Vorgabe 1; 0 = alle Tests
+  wie bis 1.2.0). Spätere Ordner werden weiter eingerichtet und abgebaut
+  (Paket laden, Helfer, `setup-*.R`), denn ein Fehler dort ergibt auch im
+  vollen Lauf `RuntimeError`. Entschieden wird über die Spalte `failed`, die
+  auch muttest liest, und nur an Dateigrenzen: Bis dahin läuft alles wie im
+  vollen Lauf, und ein Fehlschlag geht in muttest jedem Fehler vor. Die
+  Einstufung bleibt deshalb gleich, außer eine ausgelassene Testdatei hätte
+  den ganzen Testlauf beendet: Ein Hänger über das Zeitlimit ergibt dann
+  `Killed` statt `Timeout` (beides entdeckt), ein Absturz des Testprozesses
+  oder ein Fehler, der den Lauf beendet, `Killed` statt `RuntimeError`. Der
+  Vorlauf läuft immer über alle Tests, damit er jeden roten Test nennt,
 - gibt an muttest je Testdatei nur `file`, `test`, `failed`, `error` und den
   Ordner zurück. muttest bewahrt jedes Ergebnis bis zum Ende im Steuerprozess
   auf; mit der Spalte `result` waren das im Einsatz rund 18 MiB je Mutant,
@@ -222,7 +234,11 @@ Unterschied zur muttest-Zusammenfassung: muttest zählt `RuntimeError`
 (Testfehler, Zeitüberschreitung) als entdeckt; 86-mutgate zählt wie Stryker
 nur `Killed` und `Timeout` als entdeckt und `RuntimeError` gar nicht. Der
 Gate-Score ist dadurch höchstens so hoch wie der von muttest gemeldete.
-Laufzeit: Jeder Mutant führt die gesamte Testmenge aus. Bei langen Testläufen
+Laufzeit: Ein Mutant endet mit der ersten Testdatei, in der seinetwegen ein
+Test fehlschlägt; überlebende Mutanten und solche, die nur Fehler auslösen,
+führen die gesamte Testmenge aus. Wie viel der Abbruch spart, hängt davon ab,
+wie früh im Lauf ein Test den Mutanten bemerkt; die Ordner laufen in der
+Reihenfolge von `MUT_TEST_DIRS`. Bei langen Testläufen
 `MUT_TEST_EXCLUDE` setzen, `MUT_TEST_DIRS` einschränken oder `MUT_WORKERS`
 erhöhen; Schwellen bleiben unverändert. `MUT_REUSE_PATHS` erspart den Lauf
 ganz, wenn sich seit dem letzten bestandenen nichts geändert hat.

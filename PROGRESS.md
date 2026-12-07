@@ -1,5 +1,167 @@
 # PROGRESS — Langzeitgedächtnis des Builders
 
+## Nachtrag 1.2.1 — 2026-12-08
+
+Auftrag des Betreibers: Im Mutationsadapter des Presets `r-paket` endet der
+Testlauf je Mutant beim ersten fehlgeschlagenen Test. Die Einstufung jedes
+Mutanten darf sich nicht ändern, nur die Laufzeit; Schalter `MUT_FAIL_FAST`
+mit Vorgabe 1, 0 = bisheriges Verhalten. Unverändert bleiben der unmutierte
+Vorlauf über alle Tests, `MUT_TEST_EXCLUDE`, das Zeitlimit je Mutant samt
+`MUT_TEST_TIMEOUT_FACTOR`, die Wache, `MUT_PRERUN_ONLY`, das Berichtsformat
+und das Urteil in `86-mutgate`. Keine Schnittstellenänderung, daher 1.2.1.
+
+### Änderungen
+
+- `orchestrator/lib/r-mutation.R`: `MUT_FAIL_FAST` (leer oder 1: Abbruch;
+  0: alle Tests; jeder andere Wert Exit 2). Mit Abbruch verbucht ein stummer
+  Reporter (`HarnessFailFastReporter`, Unterklasse von `testthat::ListReporter`
+  mit den Fähigkeiten von `SilentReporter`) die Tests jedes Mutanten. Vor
+  jeder weiteren Testdatei fasst er die neu verbuchten Tests mit
+  `as.data.frame()` zusammen und beendet den Ordner bei `failed > 0` über den
+  Abbruchweg von testthat (Bedingungsklasse `testthat_abort_reporter`, wie
+  `max_fails`); `test_dir()` gibt dann die bis dahin verbuchten Ergebnisse
+  zurück. Spätere Ordner beginnen mit ausgelöstem Reporter: Paket laden,
+  Helfer, `setup-*.R` und Abbau laufen wie im vollen Lauf, keine Testdatei;
+  ein Fehler dort bleibt `RuntimeError` wie im vollen Lauf. Fängt eine
+  künftige testthat-Fassung die Bedingung nicht mehr, gelten die Ergebnisse,
+  die der Reporter verbucht hat. Der Vorlauf läuft immer ohne Abbruch; eine
+  Logzeile nennt den Modus.
+- Nachbesserung gegenüber dem freigegebenen Entwurf: Dieser stieg nach einem
+  Ordner mit Fehlschlag aus und richtete spätere Ordner gar nicht mehr ein.
+  Wirft deren Einrichten mit dem Mutanten einen Fehler (etwa ein Helfer, der
+  auf oberster Ebene Paketcode aufruft), ist der volle Lauf `RuntimeError`,
+  der Entwurf hätte `Killed` gemeldet. Die Gegenprobe
+  `ordner-ohne-einrichten` belegt das.
+- Begründung aus der Bestandsaufnahme an testthat 3.3.2 und muttest 0.3.0:
+  muttest stuft nach den Spalten `failed` und `error` ein, ein Fehlschlag
+  geht jedem Fehler vor (`Killed` vor `RuntimeError`). Ein Abbruch erhält
+  die Einstufung, wenn bis zu ihm alles wie im vollen Lauf geschieht und er
+  nur auf verbuchte Fehlschläge reagiert. Ein Abbruch in `test_that()`
+  verbuchte testthat als Fehler (aus `Killed` würde `RuntimeError`); ein
+  Abbruch schon beim Fehlschlag-Ereignis übersähe, dass testthat manche
+  Fehlschläge verwirft (außerhalb von `test_that()` vor einem folgenden Test
+  derselben Datei, in `describe()` vor `it()`), und machte aus `Killed`
+  `Survived`. Ein Prototyp außerhalb des Repos mit elf Szenarien bestätigte
+  das: Nur der Abbruch an Datei- und Ordnergrenzen über `failed` ergab in
+  allen elf dieselbe Einstufung wie der volle Lauf.
+- T-10: Fixture `tests/template/fixtures/r-mutfast/` (neun R-Dateien mit je
+  einem `TRUE`; `boolean_literals` ergibt neun Mutanten, die Tests in zwei
+  Ordnern legen den ersten Fehlschlag jedes Mutanten fest). Läufe mit
+  `MUT_FAIL_FAST=0` und `=1` unter `trace()` auf `.record_result`. Geprüft:
+  gleiche Einstufung je Mutant; einziger Wechsel `Timeout` → `Killed` beim
+  Hänger nach dem ersten Fehlschlag; ein Fehler beim Einrichten des zweiten
+  Ordners nach einem Fehlschlag im ersten bleibt `RuntimeError`; weniger
+  verbuchte Tests bei frühem
+  Fehlschlag, gleich viele bei spätem Fehlschlag, bei nur einem Fehler und
+  beim Überlebenden; gleicher Score; ein Fehlschlag außerhalb von
+  `test_that()`, den testthat verwirft, löst keinen Abbruch aus. Der rote
+  Vorlauf nennt mit Abbruch beide roten Tests aus beiden Ordnern;
+  `MUT_FAIL_FAST=2` endet mit Exit 2; ohne Wert gilt 1 (der Adapterhelfer
+  entfernt `MUT_FAIL_FAST` aus der Umgebung des Aufrufers).
+- Doku: `config.env.example` (`MUT_FAIL_FAST=1`), Preset `r-paket`
+  (Mutationstests, Laufzeit), README (Konfiguration, T-10, Versionen),
+  RUNBOOK; Version 1.2.1 in `CITATION.cff` und `.zenodo.json`.
+
+### Belege
+
+R 4.6.1, testthat 3.3.2, muttest 0.3.0, callr 3.8.0, shellcheck 0.11.0.
+
+Gesamtlauf (Auszug):
+
+```text
+$ time bash tests/template/run-all.sh   # Start 2026-12-08 00:27:07
+T-10 evidence fail-fast (Status ohne/mit Abbruch:Tests ohne/mit): first.R=Killed/Killed:14/5 last.R=Killed/Killed:14/14 erroronly.R=RuntimeError/RuntimeError:14/14 errorfail.R=Killed/Killed:14/11 survive.R=Survived/Survived:14/14 hangfirst.R=Timeout/Timeout:fehlerobjekt/fehlerobjekt hanglate.R=Timeout/Killed:fehlerobjekt/5 setupfail.R=RuntimeError/RuntimeError:fehlerobjekt/fehlerobjekt toplevel.R=Killed/Killed:14/11
+T-10 PASS: install=tools/install-into.sh preset-blocks=config-env,toolchain m0=done gates=deps,lint,tests,trace,territory,mutgate,golden-adr R/=unchanged rbuildignore=complete r-tests=no-abort-after-10 mutation=muttest,score=83.33,fail@90,pass@65,reuse adapter=exclude,stage-extra,timeout,red-prerun,prerun-only,config-errors,timeout-inf,narrow-columns fail-fast=same-class,timeout-to-killed,later-folder-setup,fewer-tests,score=85.71,full-prerun,default-on,config-error
+A6 PASS: T-1 T-2 T-3 T-4 MCP-Allowlist T-5B T-5 T-6 T-7 T-8 T-9 T-10 T-11
+real	4m50.623s
+(Exit 0)
+```
+
+Rot-Proben: je eine Kopie des Repos mit einer Variante von
+`orchestrator/lib/r-mutation.R`, dann T-10 (Prüfskript außerhalb des Repos):
+
+```text
+$ bash rotproben.sh <template>   # 2026-12-08 00:20
+== kontrolle: rc=0, 50s
+T-10 PASS: …
+== v1.2.0: rc=1, 31s
+T-10 FAIL: MUT_FAIL_FAST ist ohne Wert nicht 1
+== schalter-wirkungslos: rc=1, 52s          # meldet 1, bricht nie ab
+T-10 FAIL: MUT_FAIL_FAST: R/first.R: Tests '14 1 0' / '14 1 0', erwartet weniger
+== ereignisbasiert: rc=1, 49s               # Abbruch nach dem Fehlschlag-Ereignis
+T-10 FAIL: MUT_FAIL_FAST: R/toplevel.R: Status Killed 2:28:TRUE → FALSE / Survived 2:28:TRUE → FALSE, erwartet Killed / Killed
+== naiv: rc=1, 21s                          # Abbruch in add_result()
+T-10 FAIL: mutgate rc=1
+== abbruch-auch-bei-fehler: rc=1, 48s
+T-10 FAIL: MUT_FAIL_FAST: R/erroronly.R: Tests '14 0 1' / '5 0 1', erwartet gleich
+== vorlauf-mit-abbruch: rc=1, 52s
+T-10 FAIL: MUT_FAIL_FAST: roter Vorlauf nennt nicht beide roten Tests
+== ordner-ohne-einrichten: rc=1, 49s        # Entwurf: Ausstieg nach dem Ordner
+T-10 FAIL: MUT_FAIL_FAST: R/setupfail.R: Status RuntimeError 3:29:TRUE → FALSE / Killed 3:29:TRUE → FALSE, erwartet RuntimeError / RuntimeError
+```
+
+`naiv` scheitert schon am mutgate-Lauf von T-10: Aus jedem `Killed` wird
+`RuntimeError`, der Score fällt unter die Schwelle.
+
+Ausnahme und Parallelmodus, je ein Paket mit einem Mutanten, Fehlschlag in
+`test-a.R`, das Ereignis in `test-b.R`:
+
+```text
+withr::defer(stop(...), teardown_env())   MUT_FAIL_FAST=0: RuntimeError   =1: Killed
+Absturz (SIGKILL im Testprozess)          MUT_FAIL_FAST=0: RuntimeError   =1: Killed
+teardown(stop(...))                       MUT_FAIL_FAST=0: Killed         =1: Killed
+TESTTHAT_PARALLEL=true, nur Vorlauf       1.2.1 und 1.2.0: Exit 2, "testthat subprocess failed to start"
+```
+
+Weitere Prüfungen: `bash -n` für T-10 und `config.env.example`; shellcheck
+für T-10 mit denselben fünf Hinweisen wie vorher (SC1091, SC2015,
+3 × SC2251), für `config.env.example` neu nur SC2034 für `MUT_FAIL_FAST` wie
+für jede Variable der per `source` gelesenen Datei; `parse()` für den
+Adapter und die Fixture-Dateien. Abnahme an einem großen Paket aus dem
+Einsatz (Vergleich je Mutant, Laufzeit): steht aus.
+
+### Bekannte Schulden und offene Risiken
+
+- Ausnahme von der gleichen Einstufung: Was erst in einer ausgelassenen
+  Testdatei den ganzen Testlauf beendet hätte, fehlt mit Abbruch. Ein Hänger
+  über das Zeitlimit ergibt `Killed` statt `Timeout` (Score gleich). Ein
+  Absturz des Testprozesses oder ein Fehler, den testthat keinem Test
+  zuordnet und der den Lauf beendet (belegt mit
+  `withr::defer(stop(...), teardown_env())`; ein Fehler in `teardown()`
+  beendet ihn nicht), ergibt `Killed` statt `RuntimeError`; der Mutant zählt
+  dann im Score mit. Beides setzt einen schon verbuchten
+  Fehlschlag voraus, der Mutant ist also von einem Test entdeckt. Vermeiden
+  lässt es sich nur mit `MUT_FAIL_FAST=0`.
+- Unabhängig vom Abbruch (testthat 3.3.2): Ein Fehlschlag außerhalb von
+  `test_that()`, auf den in derselben Datei noch ein `test_that()` folgt,
+  und ein Fehlschlag in `describe()` vor einem `it()` fehlen im Ergebnis;
+  muttest sieht sie mit und ohne Abbruch nicht. Ein Mutant, den nur ein
+  solcher Fehlschlag bemerkt, überlebt.
+- Parallelmodus von testthat (`Config/testthat/parallel` oder
+  `TESTTHAT_PARALLEL`): Der Adapter ruft `test_dir()` ohne `package`, und
+  testthat startet dann keine Teilprozesse („testthat subprocess failed to
+  start“). Das galt schon in 1.2.0; der Abbruch ändert daran nichts. Kein
+  Umbau in 1.2.1.
+- Der Abbruch nutzt zwei Eigenschaften von testthat 3.3.2, die keine
+  zugesagte Schnittstelle sind: `start_file()` ist der erste Reporteraufruf
+  einer Datei, und `with_reporter()` fängt die Abbruchbedingung. Fängt eine
+  spätere Fassung sie nicht mehr, gibt der Rückfall die verbuchten Ergebnisse
+  zurück; ruft sie `start_file()` nicht mehr auf, läuft jeder Mutant wieder
+  voll, und T-10 meldet „erwartet weniger“. In beiden Fällen zählen nur
+  verbuchte Ergebnisse, die Einstufung bliebe gleich.
+- Zwischen Berichten mit `MUT_FAIL_FAST=0` und `=1` kann sich die Aufteilung
+  zwischen `Killed` und `Timeout` verschieben, nie der Score. Wer Berichte
+  vergleicht, fasst beides als entdeckt zusammen.
+- `MUT_FAIL_FAST` gehört wie jede `MUT_*`-Einstellung zum Übernahme-Schlüssel
+  von `86-mutgate`; Setzen oder Umstellen erzwingt einen neuen Lauf.
+
+### Nächster klarer Einstiegspunkt
+
+Abnahme an einem großen Paket aus dem Einsatz (Vergleich je Mutant, Score,
+Laufzeit mit und ohne Abbruch) nach Freigabe des Betreibers; danach Tag
+`v1.2.1`, Push und DOI-Nachtrag. Liegt der Tag nicht am 8. Dezember 2026,
+das Datum in `CITATION.cff` und im README-Abschnitt Versionen nachziehen.
+
 ## Version 1.2.0 — 2026-11-29
 
 Auftrag des Betreibers: die allgemein nützlichen Harness-Änderungen aus dem

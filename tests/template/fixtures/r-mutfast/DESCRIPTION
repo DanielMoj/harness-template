@@ -1,0 +1,14 @@
+Package: mutfastfixture
+Type: Package
+Title: Fixture Package for the Fail-Fast Mutation Self-Test
+Version: 0.0.1
+Authors@R: person("Harness", "Fixture", email = "fixture@example.org",
+    role = c("aut", "cre"))
+Description: Marked fixture for the self-test of the harness template. Each
+    file under R/ holds exactly one logical literal, so the boolean literal
+    mutator yields one mutant per file, and the tests place the first failed
+    test of each mutant at a known point of the run.
+License: MIT
+Encoding: UTF-8
+Suggests: testthat (>= 3.0.0)
+Config/testthat/edition: 3

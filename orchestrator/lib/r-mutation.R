@@ -19,8 +19,10 @@
 # MUT_TEST_TIMEOUT_FACTOR (die Grenze ist mindestens das Faktorfache des unmutierten Vorlaufs;
 # Vorgabe 5), MUT_STAGE_EXTRA_PATHS (weitere Pfade relativ zur Repo-Wurzel für die Paketkopie, etwa
 # Testdaten außerhalb der Testordner; leer = keine), MUT_PRERUN_ONLY (1 = nur der unmutierte Vorlauf;
-# setzt 86-mutgate bei Zurückstellung), MUT_WATCH_SECONDS, MUT_WATCH_CPU, MUT_WATCH_MAXKILL (Wache für
-# hängende Worker, orchestrator/lib/mut-watch.sh; MUT_WATCH_SECONDS leer = aus).
+# setzt 86-mutgate bei Zurückstellung), MUT_FAIL_FAST (1 oder leer = der Testlauf eines Mutanten endet
+# vor der nächsten Testdatei, sobald ein Test fehlgeschlagen ist; 0 = jeder Mutant durchläuft alle Tests;
+# der unmutierte Vorlauf läuft immer vollständig), MUT_WATCH_SECONDS, MUT_WATCH_CPU, MUT_WATCH_MAXKILL
+# (Wache für hängende Worker, orchestrator/lib/mut-watch.sh; MUT_WATCH_SECONDS leer = aus).
 
 say <- function(...) cat("r-mutation: ", ..., "\n", sep = "")
 infra <- function(...) {
@@ -63,6 +65,9 @@ extra_paths <- env_list("MUT_STAGE_EXTRA_PATHS", "", "[[:space:]]+")
 unsafe <- extra_paths[grepl("^/", extra_paths) | grepl("(^|/)\\.\\.(/|$)", extra_paths)]
 if (length(unsafe)) infra("unsicherer MUT_STAGE_EXTRA_PATHS-Eintrag: ", paste(unsafe, collapse = ", "))
 prerun_only <- identical(Sys.getenv("MUT_PRERUN_ONLY", ""), "1")
+fail_fast <- Sys.getenv("MUT_FAIL_FAST", "")
+if (!fail_fast %in% c("", "0", "1")) infra("MUT_FAIL_FAST muss 0 oder 1 sein: ", fail_fast)
+fail_fast <- !identical(fail_fast, "0")
 watch_window <- Sys.getenv("MUT_WATCH_SECONDS", "")
 if (nzchar(watch_window)) {
   if (!grepl("^[1-9][0-9]*$", watch_window)) infra("MUT_WATCH_SECONDS muss eine positive Ganzzahl sein: ", watch_window)
@@ -129,28 +134,79 @@ if (is.null(plan) || nrow(plan) == 0) {
 # Ein Mutant gilt als entdeckt, sobald ein Test eines der Rollenordner ihn bemerkt. Die Tests eines
 # Mutanten laufen in einem eigenen R-Prozess; nach `timeout` Sekunden wird er samt Kindprozessen
 # beendet, und der Mutant zählt als Timeout (entdeckt). Testdateien, deren Testname auf `exclude`
-# passt, laufen nicht; ein Ordner ohne verbleibende Testdatei wird übersprungen.
+# passt, laufen nicht; ein Ordner ohne verbleibende Testdatei wird übersprungen. Mit `fail_fast`
+# entfallen alle weiteren Testdateien, sobald testthat einen Test mit failed > 0 verbucht hat;
+# Einrichten und Abbau jedes Ordners laufen weiter. muttest stuft dann wie nach dem vollen Lauf ein:
+# Ein Fehlschlag geht jedem Fehler vor (Killed), und bis zum Abbruch läuft alles wie im vollen Lauf.
 HarnessTestStrategy <- R6::R6Class("HarnessTestStrategy",
   inherit = muttest::TestStrategy,
   public = list(
     dirs = NULL,
     exclude = NULL,
     timeout = NULL,
+    fail_fast = FALSE,
     timeout_tag = "harness-timeout:",
-    initialize = function(dirs, exclude, timeout) {
+    initialize = function(dirs, exclude, timeout, fail_fast = FALSE) {
       self$dirs <- dirs
       self$exclude <- exclude
       self$timeout <- timeout
+      self$fail_fast <- fail_fast
     },
     execute = function(path, plan, reporter) {
-      run_tests <- function(dirs, exclude, reporter) {
+      run_tests <- function(dirs, exclude, reporter, fail_fast) {
         filter <- if (nzchar(exclude)) exclude
+        # Stummer Reporter für fail_fast; er wird hier definiert, weil callr die Funktion ohne ihre
+        # Umgebung überträgt. Er verbucht wie der ListReporter von test_dir(). Vor jeder weiteren
+        # Testdatei fasst er die neu verbuchten Tests mit testthat zusammen (Spalte failed, dieselbe,
+        # die muttest liest). Ab dem ersten Fehlschlag beendet er den Ordner vor jeder Testdatei über
+        # den Abbruchweg von testthat (Klasse testthat_abort_reporter, wie bei max_fails); test_dir()
+        # gibt dann die verbuchten Ergebnisse zurück. Ein Fehler (error) löst nicht aus. Abgebrochen
+        # wird nur an der Dateigrenze: Innerhalb von test_that() verbuchte testthat die Bedingung als
+        # Fehler, und nur die verbuchten Tests zählen, denn testthat verwirft etwa einen Fehlschlag
+        # außerhalb von test_that(), auf den in derselben Datei noch ein test_that() folgt. Spätere
+        # Ordner beginnen mit tripped = TRUE: Paket laden, Helfer, setup-Dateien und Abbau laufen wie
+        # im vollen Lauf, keine Testdatei. Ein Fehler dort macht den Mutanten in beiden Läufen zum
+        # RuntimeError.
+        fail_fast_reporter <- if (fail_fast) R6::R6Class("HarnessFailFastReporter",
+          inherit = testthat::ListReporter,
+          public = list(
+            checked = 0L,
+            tripped = FALSE,
+            initialize = function(tripped = FALSE) {
+              super$initialize()
+              # Fähigkeiten wie SilentReporter, der hier bisher lief (ListReporter meldet parallel_updates).
+              self$capabilities$parallel_updates <- FALSE
+              self$tripped <- tripped
+            },
+            start_file = function(name) {
+              recorded <- self$get_results()
+              if (length(recorded) > self$checked) {
+                fresh <- structure(recorded[seq.int(self$checked + 1L, length(recorded))],
+                  class = "testthat_results")
+                self$checked <- length(recorded)
+                if (any(as.data.frame(fresh)$failed > 0)) self$tripped <- TRUE
+              }
+              if (self$tripped) {
+                stop(structure(class = c("harness_fail_fast", "testthat_abort_reporter", "error", "condition"),
+                  list(message = "r-mutation: Fehlschlag verbucht, weitere Testdateien entfallen", call = NULL)))
+              }
+              super$start_file(name)
+            }
+          )
+        )
         results <- list()
+        tripped <- FALSE
         for (dir in dirs) {
           # full.names = FALSE wie in test_dir: Der Filter gilt dem Testnamen, nicht dem Pfad.
           if (!length(testthat::find_test_scripts(dir, filter = filter, invert = TRUE, full.names = FALSE))) next
-          outcome <- as.data.frame(testthat::test_dir(dir, filter = filter, invert = TRUE,
-            reporter = reporter, stop_on_failure = FALSE, load_package = "source"
+          used <- if (fail_fast) fail_fast_reporter$new(tripped) else reporter
+          outcome <- as.data.frame(tryCatch(
+            testthat::test_dir(dir, filter = filter, invert = TRUE,
+              reporter = used, stop_on_failure = FALSE, load_package = "source"
+            ),
+            # Fängt testthat die Abbruchbedingung einmal nicht mehr selbst, gelten die Ergebnisse,
+            # die der Reporter bis dahin verbucht hat.
+            harness_fail_fast = function(cnd) used$get_results()
           ))
           # Nur die Spalten, die muttest (failed, error) und der Vorlauf (file, test) lesen. Die
           # Listenspalte result hält die Expectation-Objekte, und muttest bewahrt jedes Ergebnis bis
@@ -158,6 +214,7 @@ HarnessTestStrategy <- R6::R6Class("HarnessTestStrategy",
           outcome <- outcome[intersect(c("file", "test", "failed", "error"), names(outcome))]
           outcome$dir <- rep(dir, nrow(outcome))
           results[[length(results) + 1L]] <- outcome
+          if (fail_fast && any(outcome$failed > 0)) tripped <- TRUE
         }
         if (!length(results)) return(list())
         do.call(rbind, results)
@@ -165,7 +222,7 @@ HarnessTestStrategy <- R6::R6Class("HarnessTestStrategy",
       limit <- self$timeout
       tag <- self$timeout_tag
       tryCatch(
-        callr::r(run_tests, args = list(self$dirs, self$exclude, reporter),
+        callr::r(run_tests, args = list(self$dirs, self$exclude, reporter, self$fail_fast),
           timeout = limit, cleanup_tree = TRUE
         ),
         callr_timeout_error = function(e) {
@@ -185,7 +242,8 @@ skipped <- if (nzchar(exclude)) unlist(lapply(test_dirs, function(dir) {
 say(nrow(plan), " Mutanten in ", paste(files, collapse = ", "), "; Tests: ", paste(test_dirs, collapse = ", "),
   if (length(skipped)) paste0("; ausgelassen nach MUT_TEST_EXCLUDE='", exclude, "': ", paste(skipped, collapse = ", ")))
 
-# Unmutierter Vorlauf mit demselben Testsatz in einer eigenen Kopie, immer vor dem ersten Mutanten.
+# Unmutierter Vorlauf mit demselben Testsatz in einer eigenen Kopie, immer vor dem ersten Mutanten und
+# immer vollständig, auch bei MUT_FAIL_FAST=1, denn er nennt alle roten Tests.
 # Scheitern darin schon Tests, endet der Lauf hier mit Exit 3: Über einem roten Vorlauf zählte jeder
 # Mutant als entdeckt (Fehlschlag) oder als RuntimeError (nur Fehler, im Score nicht gezählt); der
 # Lauf wäre wertlos und kostete Stunden. Sonst ist die Grenze mindestens das Faktorfache seiner
@@ -197,7 +255,7 @@ if (!file.copy(stage, base, recursive = TRUE)) infra("Kopie für den unmutierten
 setwd(file.path(base, "pkg"))
 started <- proc.time()[["elapsed"]]
 unmutated <- tryCatch(
-  HarnessTestStrategy$new(test_dirs, exclude, Inf)$execute(test_dirs[1], NULL, "silent"),
+  HarnessTestStrategy$new(test_dirs, exclude, Inf, fail_fast = FALSE)$execute(test_dirs[1], NULL, "silent"),
   error = function(e) infra("unmutierter Testlauf gescheitert: ", conditionMessage(e))
 )
 seconds <- proc.time()[["elapsed"]] - started
@@ -231,6 +289,8 @@ if (is.finite(timeout)) {
 } else {
   say("Zeitlimit je Mutant: keins (MUT_TEST_TIMEOUT leer)")
 }
+say(if (fail_fast) "Testlauf je Mutant endet nach der ersten Testdatei mit Fehlschlag (MUT_FAIL_FAST=1)"
+  else "Testlauf je Mutant über alle Tests (MUT_FAIL_FAST=0)")
 
 # Wache für hängende Worker: läuft neben muttest und endet mit dem Steuerprozess (mut-watch.sh).
 watch <- NULL
@@ -246,7 +306,7 @@ muttest::muttest(
     muttest::ProgressMutationReporter$new(),
     muttest::JSONMutationReporter$new(path = report)
   ),
-  test_strategy = HarnessTestStrategy$new(test_dirs, exclude, timeout),
+  test_strategy = HarnessTestStrategy$new(test_dirs, exclude, timeout, fail_fast = fail_fast),
   workers = workers,
   # Die eigene Grenze von muttest (mirai .timeout, Vorgabe 600 s) zählt ab dem Einreihen in die
   # Warteschlange und führt zu RuntimeError; das Zeitlimit je Mutant setzt HarnessTestStrategy.

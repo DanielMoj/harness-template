@@ -29,6 +29,9 @@ halts for the operator without rollback instead of being retried, an
 interrupt no longer leaves the run unprotected, and mutation testing can
 reuse unchanged results, keep a baseline per set of files, run only before
 review and stop hung workers; every change is covered by a self-test.
+Version 1.2.1 stops the tests of a mutant after the first test file with a
+failed test; each mutant keeps its classification unless a skipped test file
+would have ended the whole run, by a hang or a crash.
 
 ## Überblick für Außenstehende
 
@@ -70,11 +73,12 @@ fest.
 
 ---
 
-Stand **v1.2.0**: Fassung 1.1.1 (R-Pakete, Einsetzen in bestehende Repos,
+Stand **v1.2.1**: Fassung 1.1.1 (R-Pakete, Einsetzen in bestehende Repos,
 drei Modellanbieter, Rundenbindung der Verdicts) mit den Lehren aus dem
 ersten langen Einsatz des Presets `r-paket`: Aufsicht der Modellphasen,
 Schutz bei Abbruch und Rollback, Status während der Phase und ein
-belastbarerer Mutationslauf (Abschnitt 11). Bauplan, zwei anfängliche
+belastbarerer Mutationslauf, der seit 1.2.1 die Tests eines Mutanten nach
+dem ersten Fehlschlag beendet (Abschnitt 11). Bauplan, zwei anfängliche
 adversarielle Prüfberichte, Rework und Nachprüfungen des Abnahmestands `v1.0`
 liegen unter `docs/template/`.
 
@@ -652,7 +656,9 @@ Meilenstein.
   wie bis 1.1.1: `MUT_FLAKE_MARGIN`, `MUT_REUSE_PATHS`, `MUT_BASELINE_SCOPE`,
   `MUT_ONLY_BEFORE_REVIEW`; für den R-Adapter `MUT_TEST_EXCLUDE`,
   `MUT_TEST_TIMEOUT`, `MUT_TEST_TIMEOUT_FACTOR`, `MUT_STAGE_EXTRA_PATHS` und
-  die Wache `MUT_WATCH_SECONDS`, `MUT_WATCH_CPU`, `MUT_WATCH_MAXKILL`.
+  die Wache `MUT_WATCH_SECONDS`, `MUT_WATCH_CPU`, `MUT_WATCH_MAXKILL`; seit
+  1.2.1 `MUT_FAIL_FAST` (leer oder 1: der Testlauf eines Mutanten endet nach
+  der ersten Testdatei mit Fehlschlag; 0: alle Tests wie bis 1.2.0).
 - Zusatzterritorien: `BUILDER_EXTRA_PATHS_REGEX`,
   `REVIEWER_EXTRA_PATHS_REGEX`, `QA_EXTRA_PATHS_REGEX`; der Rebuild-Umfang
   steht in `REBUILD_PATHS`.
@@ -855,7 +861,7 @@ unter `/tmp` und fährt die echte Orchestrator-/Gate-/Statuslogik mit
 | T-7 | Territorien, Logschutz, Rollen-Umgebung, Signal ohne Rollback und verlorene Sicherung als FATAL, versionierte Datei nach Rollback erhalten, STOP während einer Phase (keine Verletzung, nie committet), Flag-/Guard-Prüfung mit allen Mustern der Verbotslisten (Negativfälle) und `auto_edit`/`auto-edit` samt Routenprobe (Positivfälle), veraltetes und fehlendes Verdict als FATAL samt Wiederanlauf, Vertrags- und Manifestfehler |
 | T-8 | Gate-error/fail, Mutation-Ratchet, roter Vorlauf, Flake-Grenze, Übernahme, Baseline je Umfang, Zurückstellung samt Nachholen im Verifier, Wache für hängende Worker mit Attrappen-Prozessen, Trace, Golden-ADR und Territory-Marker |
 | T-9 | `tools/install-into.sh`: Projektdateien unberührt, Zusammenführen von `.gitignore`, `.gitattributes` und `.Rbuildignore`, `reference/quellen/` ignoriert, Katalog, docs/pkgdown-Konfliktbericht, Probelauf, Wiederholung, Modi 100755 bei `core.filemode=false` und im frischen Klon |
-| T-10 | Preset `r-paket`: Einsetzen per Installer, die markierten Preset-Blöcke unverändert, M0 mit Attrappen bis DONE, deps/lint/tests/trace/territory/mutgate/golden-adr grün, `R/` unverändert, Test-Gate über zehn Fehlschläge hinaus, danach echter muttest-Lauf gegen `86-mutgate` mit Flake-Grenze, Wache und Übernahme, dazu der Adapter an einem eigenen Paket (Testauswahl, Zusatzpfade, Zeitlimit, roter und reiner Vorlauf, `timeout = Inf`, schmale Ergebnisspalten); ohne R „übersprungen: R fehlt“, nie PASS |
+| T-10 | Preset `r-paket`: Einsetzen per Installer, die markierten Preset-Blöcke unverändert, M0 mit Attrappen bis DONE, deps/lint/tests/trace/territory/mutgate/golden-adr grün, `R/` unverändert, Test-Gate über zehn Fehlschläge hinaus, danach echter muttest-Lauf gegen `86-mutgate` mit Flake-Grenze, Wache und Übernahme, dazu der Adapter an einem eigenen Paket (Testauswahl, Zusatzpfade, Zeitlimit, roter und reiner Vorlauf, `timeout = Inf`, schmale Ergebnisspalten) und `MUT_FAIL_FAST` am Fixture `r-mutfast` (gleiche Einstufung je Mutant mit und ohne Abbruch bis auf Timeout → Killed bei einem Hänger nach dem Fehlschlag, Fehler beim Einrichten eines späteren Ordners, weniger Tests, voller Vorlauf); ohne R „übersprungen: R fehlt“, nie PASS |
 | T-11 | Status zu Beginn von Modellphase und Gate-Lauf und nach Laufende; Leerlauf und harte Grenze (auch ohne `timeout`-Programm) als HALT ohne Rollback und ohne Retry, auch mit Transportmuster im Log; aktive Rolle läuft weiter; `MUT_ONLY_BEFORE_REVIEW` aus, an, ohne QA und mit rein error endendem Lauf vor QA |
 
 Der Suite-Lauf hängt Auditzeilen an den ignorierten Laufzeitpfad
@@ -961,6 +967,19 @@ Review hinzu, alle als Schalter mit Vorgabe wie bis 1.1.1. Die Prompts 50 und
 Fehlschlägen ab. Selbsttests: T-4 und T-6 bis T-10 erweitert, T-11 neu. Keine
 bestehende Prüfung und keine Schwelle wurde abgeschwächt; Belege in
 `PROGRESS.md`.
+
+`v1.2.1` (8. Dezember 2026) verkürzt den Mutationslauf des R-Adapters: Der
+Testlauf eines Mutanten endet vor der nächsten Testdatei, sobald testthat
+einen Test mit Fehlschlag verbucht hat (`MUT_FAIL_FAST`, Vorgabe 1; 0 = alle
+Tests wie bis 1.2.0). Entschieden wird über die Spalte `failed`, die auch
+muttest liest, und nur an Dateigrenzen; spätere Ordner werden weiter
+eingerichtet und abgebaut. Die Einstufung jedes Mutanten bleibt gleich, außer
+eine ausgelassene Testdatei hätte den ganzen Testlauf beendet: Ein Hänger über
+das Zeitlimit ergibt dann `Killed` statt `Timeout`, ein Absturz `Killed` statt
+`RuntimeError`. Unverändert sind der unmutierte Vorlauf (immer über alle
+Tests), Zeitlimit, Testauswahl, Wache, Berichtsformat und das Urteil in
+`86-mutgate`. Selbsttest: T-10 mit dem Fixture `r-mutfast`, mit und ohne
+Abbruch; Belege und Rot-Proben in `PROGRESS.md`.
 
 ## 12. FAQ
 
@@ -1088,9 +1107,9 @@ tragen den Autor `Codex <codex@local>`; der übrige (`3d95ed7`) legt den
 Bericht der unabhängigen Wiederabnahme ab. Die Veröffentlichungsfassung
 1.0.1 hat Claude Code vorbereitet; die Commits dazu nennen das im Vermerk
 `Co-Authored-By`. Den Umbau zu 1.1.0 hat Claude Code mit Claude Opus 5.5 nach
-dem Umbau-Auftrag des Betreibers ausgeführt, ebenso die Korrektur 1.1.1 und
-die Fassung 1.2.0 (Bestandsaufnahme, Umsetzung nach Freigabe des Betreibers);
-auch diese Commits tragen den Vermerk.
+dem Umbau-Auftrag des Betreibers ausgeführt, ebenso die Korrektur 1.1.1 sowie
+die Fassungen 1.2.0 und 1.2.1 (jeweils Bestandsaufnahme, Umsetzung nach
+Freigabe des Betreibers); auch diese Commits tragen den Vermerk.
 
 Eigenanteil von Daniel Andreas Moj: Architektur, Rollen-, Rechte- und
 Eskalationsregeln, Prüfstrategie sowie Prüfung und Freigabe der Ergebnisse.
