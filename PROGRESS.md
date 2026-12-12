@@ -118,7 +118,37 @@ für T-10 mit denselben fünf Hinweisen wie vorher (SC1091, SC2015,
 3 × SC2251), für `config.env.example` neu nur SC2034 für `MUT_FAIL_FAST` wie
 für jede Variable der per `source` gelesenen Datei; `parse()` für den
 Adapter und die Fixture-Dateien. Abnahme an einem großen Paket aus dem
-Einsatz (Vergleich je Mutant, Laufzeit): steht aus.
+Einsatz: am 12.12.2026, siehe Abnahme.
+
+### Abnahme — 2026-12-12
+
+Gerechnet am Stand eines großen R-Pakets aus dem Einsatz mit
+`MUT_FAIL_FAST=1`: 1074 Mutanten, 14 Worker. Verglichen wurde je Mutant mit
+einem Lauf unter 1.2.0 am selben Stand.
+
+- 1072 Mutanten sind gleich eingestuft.
+- Ein Mutant wechselt von `Timeout` zu `Killed`. Das ist der beschriebene
+  Hänger nach dem ersten Fehlschlag.
+- Ein Mutant wechselt von `RuntimeError` zu `Killed`. Der Abbruch war nicht
+  die Ursache: Einzelläufe mit und ohne Abbruch ergeben beide
+  `RuntimeError`. Es war ein einzelner Fehlschlag, der sich nicht wiederholt
+  hat.
+- `Survived` bleibt bei 57, der Score ist gleich (94,47 %).
+- Die Laufzeit liegt bei 28 % des Laufs unter 1.2.0: rund 4 h statt rund
+  14 h 20 min.
+
+Die Ausnahme unter „Bekannte Schulden“ deckt den Wechsel von `RuntimeError`
+zu `Killed` nicht: Sie setzt einen schon verbuchten Fehlschlag voraus, und die
+Einzelläufe zeigen keinen (kein Test schlägt fehl, fünf enden mit Fehler).
+Der Wechsel ist daher ein Befund. Eine Prüfung am Code von muttest 0.3.0 und
+des Adapters fand keinen Weg, auf dem der Abbruch eines Mutanten den Testlauf
+eines anderen stört: Die Tests jedes Mutanten laufen in einem eigenen
+R-Prozess, dessen Prozessbaum am Ende beendet wird, und in einer eigenen
+Kopie des Pakets, die danach gelöscht wird; der Abbruch geschieht nur in
+diesem Prozess. Der Betreiber hat 1.2.1 trotz des Befunds abgenommen.
+Restrisiko: Die Ursache des Fehlschlags ist unbekannt. Er wirkt in Richtung
+`RuntimeError` → `Killed`; ein solcher Fehlschlag könnte einen überlebenden
+Mutanten verdecken. Hier blieb `Survived` gleich.
 
 ### Bekannte Schulden und offene Risiken
 
@@ -157,10 +187,11 @@ Einsatz (Vergleich je Mutant, Laufzeit): steht aus.
 
 ### Nächster klarer Einstiegspunkt
 
-Abnahme an einem großen Paket aus dem Einsatz (Vergleich je Mutant, Score,
-Laufzeit mit und ohne Abbruch) nach Freigabe des Betreibers; danach Tag
-`v1.2.1`, Push und DOI-Nachtrag. Liegt der Tag nicht am 8. Dezember 2026,
-das Datum in `CITATION.cff` und im README-Abschnitt Versionen nachziehen.
+Datum der Fassung: 12.12.2026 (`CITATION.cff`, README-Abschnitt Versionen).
+Nach Tag `v1.2.1`, Push und GitHub-Release: DOI der Fassung 1.2.1 in README
+(Zitieren) und `CITATION.cff` eintragen. Für 1.3.0 vorgemerkt: Der Adapter
+hält je Mutant den ersten fehlgeschlagenen Test mit seiner Meldung fest, damit
+sich ein Wechsel wie in der Abnahme erklären lässt.
 
 ## Version 1.2.0 — 2026-11-29
 
