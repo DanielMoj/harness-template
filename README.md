@@ -1120,8 +1120,9 @@ Bauplan, Rework-Auftrag und Betreiberentscheide E1–E9 unter
 
 Bitte über die Angaben in [`CITATION.cff`](CITATION.cff) zitieren; GitHub
 zeigt sie unter „Cite this repository“ an. Bei Zenodo archiviert sind die
-Fassungen 1.0.1 und 1.2.0; 1.1.0 und 1.1.1 haben keine eigene DOI:
+Fassungen 1.0.1, 1.2.0 und 1.2.1; 1.1.0 und 1.1.1 haben keine eigene DOI:
 
+- Version 1.2.1: [10.5281/zenodo.25132824](https://doi.org/10.5281/zenodo.25132824)
 - Version 1.2.0: [10.5281/zenodo.24748009](https://doi.org/10.5281/zenodo.24748009)
 - Version 1.0.1: [10.5281/zenodo.23352918](https://doi.org/10.5281/zenodo.23352918)
 - alle Versionen (Konzept-DOI, führt stets zur neuesten Version):
@@ -1129,7 +1130,7 @@ Fassungen 1.0.1 und 1.2.0; 1.1.0 und 1.1.1 haben keine eigene DOI:
 
 Moj, Daniel Andreas (2026): harness-template: Vorlage für eine
 Multi-Agenten-Entwicklungsumgebung mit ausführbaren Abnahmeprüfungen.
-Software, Version 1.2.0. Zenodo. https://doi.org/10.5281/zenodo.24748009.
+Software, Version 1.2.1. Zenodo. https://doi.org/10.5281/zenodo.25132824.
 
 ## 17. Lizenz
 
