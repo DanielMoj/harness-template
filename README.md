@@ -968,7 +968,7 @@ Fehlschlägen ab. Selbsttests: T-4 und T-6 bis T-10 erweitert, T-11 neu. Keine
 bestehende Prüfung und keine Schwelle wurde abgeschwächt; Belege in
 `PROGRESS.md`.
 
-`v1.2.1` (8. Dezember 2026) verkürzt den Mutationslauf des R-Adapters: Der
+`v1.2.1` (12. Dezember 2026) verkürzt den Mutationslauf des R-Adapters: Der
 Testlauf eines Mutanten endet vor der nächsten Testdatei, sobald testthat
 einen Test mit Fehlschlag verbucht hat (`MUT_FAIL_FAST`, Vorgabe 1; 0 = alle
 Tests wie bis 1.2.0). Entschieden wird über die Spalte `failed`, die auch
